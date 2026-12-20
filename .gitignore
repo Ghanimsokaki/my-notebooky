@@ -1,0 +1,33 @@
+# data (NASA C-MAPSS is downloaded, never committed)
+data/
+artifacts/
+*.stl
+*.obj
+*.glb
+*.png
+!docs/**/*.png
+
+# model checkpoints
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/
+_notebooky_pkg/
