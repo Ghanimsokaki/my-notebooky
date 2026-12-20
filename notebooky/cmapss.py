@@ -30,6 +30,8 @@ The source actually used is always reported, and synthetic data is labelled
 """
 from __future__ import annotations
 
+import time
+
 import os
 import urllib.request
 from dataclasses import dataclass, field
@@ -123,12 +125,32 @@ def read_rul(path: str | os.PathLike) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 # download
 # --------------------------------------------------------------------------- #
+# A machine with no route to GitHub should fall back to synthetic data in seconds,
+# not minutes: every mirror attempt shares one wall-clock budget, and once a
+# connection looks dead we stop trying for the rest of the session.
+DOWNLOAD_BUDGET_S = 20.0
+_SESSION = {"network_dead": False, "seconds_spent": 0.0}
+
+
+def network_available() -> bool:
+    return not _SESSION["network_dead"]
+
+
 def _try_download(subset: str, dest: Path, verbose: bool = True) -> bool:
     files = [f"train_{subset}.txt", f"test_{subset}.txt", f"RUL_{subset}.txt"]
     if all((dest / f).exists() and (dest / f).stat().st_size > 1000 for f in files):
         return True  # already there
 
+    if _SESSION["network_dead"]:
+        return False
+    t_start = time.monotonic()
     for template in MIRRORS:
+        if _SESSION["seconds_spent"] > DOWNLOAD_BUDGET_S:
+            _SESSION["network_dead"] = True
+            if verbose:
+                print(f"  download budget ({DOWNLOAD_BUDGET_S:.0f}s) exhausted — "
+                      "using the synthetic fallback")
+            return False
         ok = True
         for f in files:
             url = template.format(file=f)
@@ -136,7 +158,7 @@ def _try_download(subset: str, dest: Path, verbose: bool = True) -> bool:
             try:
                 if verbose:
                     print(f"  ↓ {url}")
-                with urllib.request.urlopen(url, timeout=60) as resp:
+                with urllib.request.urlopen(url, timeout=8) as resp:
                     blob = resp.read()
                 if len(blob) < 1000:
                     raise OSError("suspiciously small file")
@@ -146,13 +168,18 @@ def _try_download(subset: str, dest: Path, verbose: bool = True) -> bool:
                     print(f"    failed: {type(exc).__name__}: {exc}")
                 ok = False
                 break
+        _SESSION["seconds_spent"] += time.monotonic() - t_start
         if ok:
             return True
+    if _SESSION["seconds_spent"] > DOWNLOAD_BUDGET_S:
+        _SESSION["network_dead"] = True
     return False
 
 
 def _try_modelscope(dest: Path, verbose: bool = True) -> bool:
     """Optional: pull the dataset from the ModelScope hub."""
+    if _SESSION["network_dead"]:
+        return False
     try:
         from modelscope.hub.snapshot_download import snapshot_download
     except Exception:

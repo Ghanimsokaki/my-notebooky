@@ -211,6 +211,20 @@ def _find_thrust(text: str) -> float | None:
     return val
 
 
+def _find_pressure(text: str) -> float | None:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:mpa|bar\b)", text, re.I)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val * 0.1 if "bar" in m.group(0).lower() else val
+
+
+def _find_eps(text: str) -> float | None:
+    m = re.search(r"(?:eps|epsilon|ε|expansion ratio|area ratio)\s*(?:of|=|≈|~)?\s*(\d+(?:\.\d+)?)",
+                  text, re.I)
+    return float(m.group(1)) if m else None
+
+
 def _find_beta(text: str) -> float | None:
     m = re.search(r"(\d+(?:\.\d+)?)\s*(?:x|times|\s)?\s*(?:the\s+)?(?:speed\s+of\s+light|c\b)", text)
     if m:
@@ -249,6 +263,7 @@ class Agent:
         self.history: list[dict] = []
         self.surrogate = None
         self.rul_result: dict | None = None
+        self.unc_result: dict | None = None
         self.last_design: dict | None = None
         self.last_vehicle: dict | None = None
         self.tools: dict[str, Callable[..., ToolResult]] = {
@@ -260,6 +275,9 @@ class Agent:
             "compare_propellants": self.compare_propellants,
             "list_artifacts": self.list_artifacts,
             "help": self.help,
+            "audit_design": self.audit_design,
+            "uncertainty": self.uncertainty,
+            "plan": self.plan,
         }
 
     # ---------------- tool: engine design --------------------------------
@@ -343,6 +361,36 @@ class Agent:
         return ToolResult(text, [png], {"numeric": num, "qi": qi})
 
     # ---------------- tool: RUL -----------------------------------------
+    def attach_uncertainty(self, rep: dict) -> None:
+        """Give the agent the calibrated interval report from §4b."""
+        self.unc_result = rep
+
+    def uncertainty(self, note: str = "") -> ToolResult:
+        """How much to trust one RUL number: MC-dropout spread + conformal q."""
+        u = self.unc_result
+        if u is None:
+            return ToolResult(
+                "No uncertainty report attached. Run "
+                "`train.uncertainty_report(model, DATA, RUL)` and call "
+                "`agent.attach_uncertainty(rep)`."
+            )
+        inside = u["coverage"] >= u["target_coverage"] - 0.05
+        verdict = ("the intervals are calibrated" if inside else
+                   "the intervals are too NARROW - do not trust a single point estimate")
+        lines = [
+            f"**Interval quality:** target {u['target_coverage']:.0%}, achieved "
+            f"{u['coverage']:.0%} over {u['n']} test windows -> {verdict}.",
+            f"**Width:** a {u['target_coverage']:.0%} interval averages "
+            f"+/- {u['mean_width'] / 2.0:.1f} cycles (q = {u['q']:.1f}, "
+            f"median sigma {np.median(u['pred_std']):.2f} cycles).",
+            f"**Two errors, not one:** point RMSE {u['point_rmse']:.1f} cycles, "
+            f"MC-mean RMSE {u['coverage_rmse_tradeoff']:.1f}. The gap is the cost of "
+            "averaging over dropout masks.",
+            "Practically: quote the maintenance decision as 'RUL = X +/- q.sigma', and "
+            "treat the widest-sigma windows as the ones to inspect first.",
+        ]
+        return ToolResult("\n".join(lines), [], {})
+
     def attach_rul(self, result: dict) -> None:
         """Give the agent the metrics from a finished training run."""
         self.rul_result = result
@@ -415,6 +463,159 @@ class Agent:
                 "Hydrolox needs ~3.5× the tank volume of kerolox for the same impulse.")
         return ToolResult(text, [], {"rows": rows})
 
+    # ---------------- tool: audit / critique + repair --------------------
+    def audit_design(self, thrust_kN: float | None = None, propellant: str | None = None,
+                     pc_MPa: float | None = None, eps: float | None = None,
+                     material: str | None = None, wall_mm: float | None = None,
+                     n_channels: int | None = None, coolant_fraction: float | None = None,
+                     inherit: bool | None = None, max_repairs: int = 4) -> ToolResult:
+        """Critique one design against the physics, then repair it step by step.
+
+        Every "fix" is a real parameter change that is *re-simulated* before it is
+        suggested — so the advice is verified, not vibes. This is the honest
+        version of v15's "check my theory and tell me what's wrong".
+        """
+        # Inheritance rule: "audit it" (no numbers at all) audits the engine we just
+        # built; "audit a 250 kN engine at 8 MPa" is a *new* engine, so the fields the
+        # user did not state fall back to the documented defaults, not to whatever was
+        # designed three turns ago.
+        if inherit is None:
+            inherit = all(v is None for v in (thrust_kN, propellant, pc_MPa, eps,
+                                              material, wall_mm, n_channels))
+        last = ((self.last_design or {}).get("best_result") or {}) if inherit else {}
+        spec = engine_mod.EngineSpec(
+            propellant=propellant or last.get("propellant", "methalox"),
+            thrust_kN=float(thrust_kN if thrust_kN is not None
+                            else last.get("thrust_vac_kN", 250.0)),
+            pc_MPa=float(pc_MPa if pc_MPa is not None else last.get("pc_MPa", 8.0)),
+            eps=float(eps if eps is not None else last.get("eps", 25.0)),
+            material=material or last.get("material", "GRCop-42"),
+            wall_mm=float(wall_mm if wall_mm is not None else last.get("wall_mm", 0.8)),
+            n_channels=int(n_channels if n_channels is not None
+                           else last.get("n_channels", 120)),
+            coolant_fraction=float(coolant_fraction if coolant_fraction is not None else 1.0),
+        )
+        res = engine_mod.simulate_engine(spec)
+
+        def violations(r: dict) -> list[str]:
+            return list(r["warnings"])
+
+        def penalty(r: dict) -> float:
+            """Severity of the violations, weighted so the wall dominates.
+
+            A repair is only accepted when this *strictly falls* — which stops the
+            search accepting a change that keeps every warning but nudges Isp up.
+            """
+            limit = engine_mod.MATERIALS[r["material"]]["t_limit"]
+            p = 40.0 * max(0.0, r["t_wall_hot_K"] / limit - 1.0)
+            p += 20.0 * max(0.0, r["coolant_dp_frac"] - 0.50)
+            p += 5.0 * max(0.0, r["coolant_dT_K"] - 400.0) / 400.0
+            # absolute wall temperature: a 2600 K "fix" is not a fix, even if the
+            # material's limit is nominally higher.
+            p += 8.0 * max(0.0, r["t_wall_hot_K"] - 1500.0) / 1000.0
+            p -= 0.5 * (r["isp_vac_s"] - 300.0) / 100.0
+            return p
+
+        applied: list[str] = []
+        trail = [(spec, res)]
+
+        # candidate repairs: (label, mutation)
+        def mutate(label: str):
+            def apply(sp: engine_mod.EngineSpec):
+                d = sp.to_dict()
+                if label == "lower chamber pressure":
+                    d["pc_MPa"] = sp.pc_MPa * 0.75
+                elif label == "raise chamber pressure":
+                    d["pc_MPa"] = sp.pc_MPa * 1.25
+                elif label == "shorten the nozzle (lower ε)":
+                    d["eps"] = max(6.0, sp.eps * 0.75)
+                elif label == "lengthen the nozzle (higher ε)":
+                    d["eps"] = sp.eps * 1.25
+                elif label == "thin the liner":
+                    d["wall_mm"] = max(0.4, sp.wall_mm * 0.7)
+                elif label == "more cooling channels":
+                    d["n_channels"] = int(min(400, (sp.n_channels or 120) * 1.5))
+                elif label == "more coolant flow":
+                    d["coolant_fraction"] = 1.0
+                elif label == "faster coolant":
+                    d["coolant_velocity_target"] = sp.coolant_velocity_target * 1.3
+                elif label == "hotter-capable material":
+                    d["material"] = "C-C-SiC" if sp.material != "C-C-SiC" else sp.material
+                elif label == "switch to methalox (no coking limit)":
+                    d["propellant"] = "methalox"
+                return engine_mod.EngineSpec.from_dict(d)
+            return apply
+
+        candidates = [
+            "lower chamber pressure", "raise chamber pressure",
+            "shorten the nozzle (lower ε)", "lengthen the nozzle (higher ε)",
+            "thin the liner", "more cooling channels", "more coolant flow",
+            "faster coolant", "hotter-capable material",
+            "switch to methalox (no coking limit)",
+        ]
+
+        used: set[str] = set()
+        for _ in range(max_repairs):
+            if not res["warnings"]:
+                break
+            base = penalty(res)
+            best = None
+            for label in candidates:
+                if label in used:
+                    continue
+                trial = mutate(label)(spec)
+                try:
+                    r = engine_mod.simulate_engine(trial)
+                except Exception:  # noqa: BLE001 - a repair may be unphysical
+                    continue
+                gain = base - penalty(r)
+                if gain > 1e-3 and (best is None or gain > best[0]):
+                    best = (gain, label, r, trial)
+            if best is None:
+                break
+            _, label, res, spec = best
+            used.add(label)
+            applied.append(label)
+            trail.append((spec, res))
+
+        bullets = [
+            f"**Verdict:** {'PASSES the constraint checks' if not res['warnings'] else 'does NOT close'} "
+            f"after {len(applied)} repair step(s).",
+            "",
+            f"**Start point:** {engine_mod.PROPELLANTS[trail[0][0].propellant]['label']}, "
+            f"{trail[0][0].thrust_kN:.0f} kN, pc {trail[0][0].pc_MPa:.1f} MPa, "
+            f"ε {trail[0][0].eps:.0f}, {trail[0][0].material}, "
+            f"wall {trail[0][0].wall_mm:.1f} mm, {trail[0][0].n_channels or 'auto'} channels",
+            f"  → Isp {trail[0][1]['isp_vac_s']:.0f} s, hot wall "
+            f"{trail[0][1]['t_wall_hot_K']:.0f} K, Δp "
+            f"{trail[0][1]['coolant_dp_frac']:.0%}, ΔT {trail[0][1]['coolant_dT_K']:.0f} K",
+            "",
+        ]
+        if trail[0][1]["warnings"]:
+            bullets.append("**Problems found:**")
+            bullets += [f"* {w}" for w in trail[0][1]["warnings"]]
+            bullets.append("")
+        if applied:
+            bullets.append("**Repairs applied (each one re-simulated before acceptance):**")
+            for i, (label, (sp, r)) in enumerate(zip(applied, trail[1:]), 1):
+                bullets.append(
+                    f"{i}. {label} → Isp {r['isp_vac_s']:.0f} s, wall "
+                    f"{r['t_wall_hot_K']:.0f} K, Δp {r['coolant_dp_frac']:.0%}, "
+                    f"ΔT {r['coolant_dT_K']:.0f} K"
+                )
+            bullets.append("")
+        bullets += [
+            f"**Final design:** pc {spec.pc_MPa:.1f} MPa, ε {spec.eps:.0f}, "
+            f"{spec.material}, wall {spec.wall_mm:.2f} mm, "
+            f"{res['n_channels']} channels, Isp {res['isp_vac_s']:.0f} s, "
+            f"dry {res['mass_kg']:.0f} kg",
+        ]
+        if res["warnings"]:
+            bullets += ["", "**Still open:** " + "; ".join(res["warnings"]) +
+                        " — this needs a different architecture (film cooling, "
+                        "higher pump pressure) rather than a parameter tweak."]
+        return ToolResult("\n".join(bullets), [], {"final": res, "applied": applied})
+
     # ---------------- tool: help ----------------------------------------
     def help(self) -> ToolResult:
         text = (
@@ -430,6 +631,10 @@ class Agent:
             "* **Warp bubble cost** — \"warp at 0.5c with a 100 m radius\".\n"
             "* **Explain** — kerolox, methalox, cycles, nozzles, materials, stability, "
             "Noyron, warp, datasets.\n"
+            "* **Audit a design** — \"audit my 400 kN kerolox engine at 6 MPa\" → finds the "
+            "violations and applies *verified* repairs.\n"
+            "* **Chain a plan** — \"design a 250 kN methalox engine, then audit it\" → runs "
+            "both steps and carries the design forward.\n"
             "* **Files** — \"where are the files?\"\n\n"
             "Set `MODELSCOPE_API_KEY` (or `OPENAI_API_KEY`) and I will route through an "
             "LLM instead of the built-in parser — same tools, nicer prose."
@@ -459,6 +664,22 @@ class Agent:
                 "radius_m": radius if radius is not None else 100.0,
                 "wall_m": 1.0,
             }
+        if any(k in t for k in ("audit", "critique", "what is wrong", "what's wrong",
+                                "check my design", "fix my", "is my design",
+                                "does my engine", "review my")):
+            args = {}
+            if thrust is not None:
+                args["thrust_kN"] = thrust
+            if (prop := _propellant(t)) is not None:
+                args["propellant"] = prop
+            if (pres := _find_pressure(t)) is not None:
+                args["pc_MPa"] = pres
+            if (eps := _find_eps(t)) is not None:
+                args["eps"] = eps
+            return "audit_design", args
+        if any(k in t for k in ("how sure", "uncertain", "confidence", "conformal",
+                                "coverage", "error bar", "interval")):
+            return "uncertainty", {}
         if any(k in t for k in ("rul", "remaining useful", "cmapss", "turbofan", "engine health")):
             return "predict_rul", {}
         if any(k in t for k in ("compare", "versus", " vs ")) and any(
@@ -467,8 +688,8 @@ class Agent:
         if any(k in t for k in ("vehicle", "rocket design", "launch vehicle", "full rocket",
                                 "fins", "stage")):
             return "design_vehicle", {
-                "thrust_kN": thrust or 250.0,
-                "propellant": _propellant(t),
+                "thrust_kN": thrust or (self.last_design or {}).get("target_thrust_kN", 250.0),
+                "propellant": _propellant(t) or "methalox",
             }
         if any(k in t for k in ("design", "engine", "nozzle", "thruster", "build", "make",
                                 "cad", "3d model", "mesh", "obj", "stl")) and not any(
@@ -485,12 +706,93 @@ class Agent:
             return "help", {}
         return "explain", {"topic": text}
 
+    # ---------------- self-check -----------------------------------------
+    _SANITY = {
+        # propellant -> (min isp, max isp) in vacuum [s]
+        "kerolox": (250.0, 350.0),
+        "methalox": (280.0, 400.0),
+        "hydrolox": (330.0, 480.0),
+    }
+
+    def self_check(self, tool: str, kwargs: dict, res: ToolResult) -> list[str]:
+        """Flag numbers that cannot be right, *after* the tool has run.
+
+        This is the cheap half of self-critique: the tools own the physics, so the
+        agent only has to notice when a result contradicts a hard bound (Isp outside
+        every propellant's band, a wall below the coolant inlet, a negative mass,
+        a "stable" vehicle with a negative margin). Anything flagged is appended to
+        the answer instead of being silently shipped.
+        """
+        notes: list[str] = []
+        payload = res.data or {}
+        r = payload.get("final") or payload.get("result") or payload
+        if isinstance(r, dict) and "isp_vac_s" in r:
+            prop = r.get("propellant", kwargs.get("propellant", ""))
+            lo, hi = self._SANITY.get(prop, (200.0, 500.0))
+            isp = float(r["isp_vac_s"])
+            if not (lo <= isp <= hi):
+                notes.append(f"Isp {isp:.0f} s is outside the {prop} band {lo:.0f}-{hi:.0f} s "
+                             "— treat this as a model artefact, not a design")
+            if float(r.get("t_wall_hot_K", 300)) < float(r.get("t_wall_cold_K", 0)):
+                notes.append("hot wall colder than the coolant wall — impossible; "
+                             "the cooling solve did not converge")
+            if float(r.get("mass_kg", 1)) <= 0:
+                notes.append("negative dry mass — mass correlation out of range")
+        if isinstance(r, dict) and "static_margin_calibers" in r:
+            if r["static_margin_calibers"] < 0 and r.get("stable"):
+                notes.append("negative static margin reported as stable — inconsistent")
+        if isinstance(r, dict) and r.get("mass_kg", 0) and r.get("mass_kg") < 0:
+            notes.append("negative exotic mass is the *result*, not an error — but it "
+                         "means the drive needs matter with negative energy density")
+        return notes
+
+    # ---------------- multi-step plans -----------------------------------
+    @staticmethod
+    def _split_plan(text: str) -> list[str]:
+        """Split "do X, then Y and finally Z" into ordered steps."""
+        import re as _re
+
+        parts = _re.split(r"\s*(?:;|\bthen\b|\bafter that\b|\band finally\b|\bfinally\b|"
+                          r"\band then\b|\n)\s*", text, flags=_re.I)
+        steps = [p.strip(" ,.") for p in parts if p and len(p.strip(" ,.")) > 2]
+        # "design a rocket and check its stability" is *one* request with a
+        # conjunction, not two: only split on temporal markers, never bare "and".
+        return steps if len(steps) > 1 else []
+
+    def plan(self, text: str, use_llm: bool | None = None) -> dict:
+        """Run a multi-step request step by step, carrying the design forward."""
+        t0 = time.time()
+        steps = self._split_plan(text)
+        if not steps:
+            return self.chat(text, use_llm=use_llm)
+
+        outs, artifacts = [], []
+        for i, step in enumerate(steps, 1):
+            out = self.chat(step, use_llm=use_llm)
+            outs.append((i, step, out))
+            artifacts += out.get("artifacts", [])
+        body = []
+        for i, step, out in outs:
+            body.append(f"**Step {i} — {step}**\n{out['reply'].strip()}")
+            if out.get("tool"):
+                body.append(f"_[{out['tool']}]_")
+        reply = "\n\n".join(body)
+        reply += (f"\n\n_Planned and executed {len(steps)} steps; each one called the "
+                  "same verified tools as a single request would._")
+        self.history += [{"role": "user", "content": text},
+                         {"role": "assistant", "content": reply}]
+        return {"reply": reply, "tool": "plan", "args": {"steps": steps},
+                "artifacts": artifacts, "steps": [o[2] for o in outs],
+                "seconds": time.time() - t0}
+
     # ---------------- public chat ---------------------------------------
     def chat(self, text: str, use_llm: bool | None = None) -> dict:
         """One conversational turn. Returns reply text, tool used and artifacts."""
         t0 = time.time()
-        self.history.append({"role": "user", "content": text})
         use_llm = (self.llm is not None) if use_llm is None else use_llm
+        if self._split_plan(text):                  # "X, then Y, then Z"
+            return self.plan(text, use_llm=use_llm)
+        self.history.append({"role": "user", "content": text})
 
         if use_llm:
             out = self._chat_llm(text)
@@ -500,11 +802,14 @@ class Agent:
                 res = self.tools[tool](**kwargs)
             except Exception as exc:  # noqa: BLE001 - keep the chat alive
                 res = ToolResult(f"`{tool}` failed: {type(exc).__name__}: {exc}")
+            notes = self.self_check(tool, kwargs, res)
             out = {
-                "reply": res.text,
+                "reply": res.text + ("\n\n" + "\n\n".join(f"> ⚠︎ self-check: {n}"
+                                                             for n in notes) if notes else ""),
                 "tool": tool,
                 "args": kwargs,
                 "artifacts": res.artifacts,
+                "self_check": notes,
                 "seconds": time.time() - t0,
             }
 
@@ -583,10 +888,23 @@ class Agent:
              "description": "Compare propellants at a fixed thrust.",
              "args": {"thrust_kN": "number", "eps": "number"}},
             {"name": "list_artifacts", "description": "List generated files.", "args": {}},
+            {"name": "plan",
+             "description": "Run a multi-step request as an ordered plan (split on "
+                            "\"then\" / \"after that\").",
+             "args": {"text": "the full request"}},
+            {"name": "uncertainty",
+             "description": "Report the calibrated prediction interval for the RUL model.",
+             "args": {}},
+            {"name": "audit_design",
+             "description": "Critique a rocket engine design against the physics and "
+                            "apply verified repairs.",
+             "args": {"thrust_kN": "number", "propellant": "string", "pc_MPa": "number",
+                      "eps": "number", "material": "string", "wall_mm": "number",
+                      "n_channels": "number", "coolant_fraction": "number"}},
         ]
 
 
-def _propellant(text: str) -> str:
+def _propellant(text: str) -> str | None:
     t = text.lower()
     if any(k in t for k in ("methane", "methalox", "ch4", "raptor")):
         return "methalox"
@@ -594,7 +912,7 @@ def _propellant(text: str) -> str:
         return "hydrolox"
     if any(k in t for k in ("kerosene", "kerolox", "rp-1", "rp1", "merlin")):
         return "kerolox"
-    return "methalox"
+    return None      # "not stated" is different from "methalox"
 
 
 def _extract_call(raw: str) -> dict | None:

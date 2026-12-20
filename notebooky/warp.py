@@ -273,3 +273,84 @@ def caveats() -> list[str]:
         "This module computes the *classical* energy budget of an assumed metric. "
         "It is a teaching and design-study tool, not a propulsion concept.",
     ]
+
+
+# --------------------------------------------------------------------------- #
+# shape-function study and engineering budget
+# --------------------------------------------------------------------------- #
+def _energy_from_shape(dfdr, v: float, R: float, n_x: int = 360, n_rho: int = 220,
+                       extent: float = 3.5) -> dict:
+    """Integrate ρ_E for an arbitrary radial derivative ``dfdr(r)``."""
+    X = np.linspace(-extent * R, extent * R, n_x)
+    rho = np.linspace(1e-4 * R, extent * R, n_rho)
+    XX, RR = np.meshgrid(X, rho, indexing="ij")
+    r = np.maximum(np.sqrt(XX ** 2 + RR ** 2), 1e-12)
+    rho_e = -(C ** 2 / (32.0 * np.pi * G)) * v ** 2 * dfdr(r) ** 2 * RR ** 2 / r ** 2
+    energy = float(np.sum(rho_e * 2.0 * np.pi * RR) * (X[1] - X[0]) * (rho[1] - rho[0]))
+    return {"energy_J": energy, "mass_kg": energy / C ** 2,
+            "mass_solar": energy / C ** 2 / M_SUN}
+
+
+def shape_comparison(v: float = C, R: float = 100.0, delta: float = 1.0) -> list[dict]:
+    """Same bubble, three shape functions: the energy bill is not a constant.
+
+    This is why the warp literature argues about the *shape*: the source term is
+    quadratic in ``f'``, so a different profile can move the answer by orders of
+    magnitude — without changing the "it needs negative energy" conclusion.
+    """
+    sigma = sigma_from_wall(delta)
+
+    def hat(r):
+        return dshape_dr(r, R, sigma)
+
+    def gauss(r):                     # flat core, gaussian skirt (n = 4)
+        n = 4
+        x = (r / R) ** (2 * n)
+        return -2 * n * (r ** (2 * n - 1) / R ** (2 * n)) * np.exp(-x)
+
+    def soft(r):                      # top-hat with a 3x thicker wall
+        return dshape_dr(r, R, sigma / 3.0)
+
+    rows = []
+    for name, fn in (("tanh top-hat", hat), ("gaussian skirt (n=4)", gauss),
+                     ("soft top-hat (3Δ wall)", soft)):
+        out = _energy_from_shape(fn, v, R)
+        rows.append({"shape": name, "mass_kg": out["mass_kg"],
+                     "solar_masses": out["mass_solar"],
+                     "energy_J": out["energy_J"]})
+    return rows
+
+
+def budget_analysis(mass_budget_kg: float, R: float = 100.0, delta: float = 1.0) -> dict:
+    """What can a *finite* exotic-mass budget buy?
+
+    From ``M = v²R²/(12GΔ)``:  ``v_max = sqrt(12·G·Δ·M/R²)``.
+    """
+    v_max = float(np.sqrt(12.0 * G * delta * abs(mass_budget_kg) / max(R, 1e-9) ** 2))
+    r_max = float(np.sqrt(12.0 * G * delta * abs(mass_budget_kg) / C ** 2))
+    return {
+        "budget_kg": abs(mass_budget_kg),
+        "budget_solar": abs(mass_budget_kg) / M_SUN,
+        "v_max_ms": v_max,
+        "v_max_over_c": v_max / C,
+        "R_max_m_at_1c": r_max,
+        "assumed_wall_m": delta,
+    }
+
+
+def trip_analysis(distance_ly: float = 4.24, v_over_c: float = 1.0, R: float = 100.0,
+                  delta: float = 1.0) -> dict:
+    """Arrival time and energy bill for a real destination."""
+    v = v_over_c * C
+    years = distance_ly / max(v_over_c, 1e-9)
+    num = total_energy(v, R, sigma_from_wall(delta))
+    return {
+        "distance_ly": distance_ly,
+        "v_over_c": v_over_c,
+        "trip_years": years,
+        "mass_kg": num["mass_kg"],
+        "solar_masses": num["mass_solar"],
+        "energy_J": num["energy_J"],
+        "note": "Proxima Centauri is 4.24 ly away; this ignores acceleration, "
+                "creating the bubble, and stopping.",
+    }

@@ -46,13 +46,20 @@ Run order: cell 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8. Each cell is indepe
 """
 
 CELL_SETUP = r'''# ═══════════════════════════════════════════════════════════════════════════
-# 0. RUNTIME SELECTOR — Tesla T4 | ModelScope 8 vCPU/32 GB | ModelScope GPU
+# 0. RUNTIME SELECTOR — any GPU (NVIDIA / AMD / Apple / Intel) or CPU
 # ═══════════════════════════════════════════════════════════════════════════
-# "AUTO"        detect: T4/A10/A100 GPU -> t4 or gpu preset; 8-core/32 GB -> CPU preset
-# "T4_GPU"      force the Tesla T4 preset (fp16 AMP, 11M-param model)
-# "MS_CPU_8_32" force the ModelScope 8-vCPU / 32-GB preset (fp32, grad-accum)
-# "MS_GPU"      force the ModelScope 24-80 GB GPU preset (63M-313M params)
-# "CPU_TINY"    force the smoke-test preset (seconds, any laptop)
+# "AUTO"        detect: GPU -> t4 / modelscope-gpu-24g / modelscope-gpu-80g by VRAM;
+#               8-core/32-GB CPU -> modelscope-cpu-8x32; anything else -> cpu-tiny
+# "T4_GPU"        force the Tesla T4 preset        (fp16 AMP, 11M-param model)
+# "MS_CPU_8_32"   force the ModelScope CPU preset  (fp32, grad-accum, 0.7M params)
+# "MS_GPU"        force the ModelScope GPU preset  (auto-picks 24 GB or 80 GB tier)
+# "MS_GPU_8G"     force the 8 GB tier              (base, 0.7M params, grad-accum 2)
+# "MS_GPU_24G"    force the 24 GB tier             (xl,  63M params, 192 batch)
+# "MS_GPU_48G"    force the 40-48 GB tier          (xxl, 313M params, 256 batch)
+# "MS_GPU_80G"    force the 80 GB tier             (xxl, 313M params, 512 batch)
+# "APPLE_MPS"     force Apple Silicon              (fp32, no autocast)
+# "INTEL_XPU"     force Intel Arc / Max            (bf16 autocast)
+# "CPU_TINY"      force the smoke-test preset      (seconds, any laptop)
 HARDWARE_MODE = "AUTO"
 
 # QUICK=True  -> tiny models, 1-2 epochs, 800 design samples (smoke test, ~1 min)
@@ -75,7 +82,8 @@ if missing:
     print("installing:", missing)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=False)
 
-# make `import notebooky` work from wherever this notebook was opened
+# make `import notebooky` work: repo checkout first, then the copy this notebook
+# materialised from its own cells (single-file mode, see the cells above §0)
 root = None
 import pathlib
 
@@ -85,15 +93,20 @@ for cand in (pathlib.Path.cwd(), *pathlib.Path.cwd().parents):
         root = cand
         break
 if root is None:
+    materialised = pathlib.Path("_notebooky_pkg")
+    if (materialised / "notebooky" / "__init__.py").exists():
+        root = materialised
+if root is None:
     for fallback in ("/mnt/workspace/my-notebooky", "/content/my-notebooky"):
         if (pathlib.Path(fallback) / "notebooky").exists():
             root = pathlib.Path(fallback)
             break
 if root is None:
-    raise SystemExit("Could not find the `notebooky` package — open this notebook "
-                     "from the repo root (the folder that contains `notebooky/`).")
-sys.path.insert(0, str(root))
-print("repo root:", root)
+    raise SystemExit("Could not find the `notebooky` package. Either open this "
+                     "notebook from the repo root, or run the %%writefile cells at "
+                     "the top first (they materialise the package from the notebook).")
+sys.path.insert(0, str(root.resolve()))
+print("package root:", root.resolve())
 
 from notebooky import presets
 
@@ -102,12 +115,28 @@ presets.describe()
 MODE_MAP = {
     "T4_GPU": "t4",
     "MS_CPU_8_32": "modelscope-cpu-8x32",
-    "MS_GPU": "modelscope-gpu-24g",
+    "MS_GPU": None,                     # let pick() choose the tier by VRAM
+    "MS_GPU_8G": "gpu-8g",
+    "MS_GPU_24G": "modelscope-gpu-24g",
+    "MS_GPU_48G": "gpu-48g",
+    "MS_GPU_80G": "modelscope-gpu-80g",
+    "APPLE_MPS": "apple-mps",
+    "INTEL_XPU": "intel-xpu",
     "CPU_TINY": "cpu-tiny",
 }
 CFG = presets.pick(override=MODE_MAP.get(HARDWARE_MODE), quick=QUICK)
 DEVICE = CFG.device
 presets.configure_torch(CFG)
+
+if DEVICE == "cuda":
+    import torch
+    props = torch.cuda.get_device_properties(0)
+    print(f"\nGPU: {props.name}, {props.total_memory/2**30:.1f} GB, "
+          f"sm_{props.major}{props.minor}, torch {torch.__version__}")
+    print("  AMP/CUDA flags are set by presets.configure_torch(); the C-MAPSS cell")
+    print("  uses fp16 autocast automatically when the preset says amp=True.")
+else:
+    print("\nno CUDA device visible — running on CPU (fine for QUICK=True).")
 
 print("\nactive preset:")
 for k, v in CFG.to_dict().items():
@@ -325,6 +354,8 @@ tcfg = train.TrainConfig(
     grad_accum=1 if QUICK else CFG.grad_accum,
     num_workers=CFG.num_workers,
     device=DEVICE,
+    amp_dtype=CFG.amp_dtype,              # fp16 on NVIDIA/AMD, bf16 on Intel, off on MPS/CPU
+    multi_gpu=CFG.n_gpu > 1,              # DataParallel only when the box really has >1 GPU
     patience=CFG.patience if not QUICK else 2,
 )
 RUL = train.train_rul(rul_model, DATA, tcfg, verbose=True)
@@ -495,8 +526,16 @@ for i, c in enumerate(warp.caveats(), 1):
 '''
 
 CELL_AGENT = r'''# ═══════════════════════════════════════════════════════════════════════════
-# 7. AGENT — chat that actually runs the tools above
+# 8. AGENT — chat that actually runs the tools above
 # ═══════════════════════════════════════════════════════════════════════════
+# The agent is "smart" in three measurable ways, none of which need an LLM key:
+#   * a deterministic router with parsed arguments (thrust, MPa, eps, propellant);
+#   * plans: "design X then audit it" is split on temporal markers and run in order,
+#     carrying the design forward (audit inherits the engine just built);
+#   * a post-hoc self-check that flags numbers contradicting hard bounds (Isp outside
+#     the propellant's band, hot wall below the coolant wall, ...) instead of shipping
+#     them silently. With MODELSCOPE_API_KEY set, an LLM replaces the router and the
+#     same tools + checks still apply.
 import os
 from notebooky.agent import Agent, LLMClient
 
@@ -507,6 +546,7 @@ print("LLM router:", f"{llm.model} @ {llm.base_url}" if llm else "offline parser
 
 agent = Agent(llm=llm, quick=QUICK, outdir="artifacts/agent", verbose=False)
 agent.attach_rul(RUL)          # so it can talk about the C-MAPSS numbers
+agent.attach_uncertainty(UNC)  # ... and about how much to trust them
 agent.surrogate = SUR          # reuse the trained surrogate instead of refitting
 if agent.last_design is None:
     agent.last_design = results["methalox"]
@@ -518,6 +558,9 @@ PROMPTS = [
     "compare propellants at 50 kN",
     "what does a warp bubble cost at 0.5c with a 100 m radius?",
     "how did the RUL model do?",
+    "how sure are you about the RUL prediction?",
+    "design a 250 kN methalox engine then audit it",
+    "audit a 250 kN methalox engine at 8 MPa eps 25",
     "where are the files?",
 ]
 for p in PROMPTS:
@@ -525,11 +568,14 @@ for p in PROMPTS:
     print("\n" + "=" * 78)
     print("You:", p)
     print("-" * 78)
-    print(out["reply"][:1200])
+    limit = 2600 if out.get("tool") == "plan" else 1200
+    print(out["reply"][:limit])
     if out.get("tool"):
         print(f"[tool: {out['tool']}  args={out.get('args')}  {out.get('seconds', 0):.1f}s]")
     if out.get("artifacts"):
         print("[files:", ", ".join(os.path.basename(a) for a in out["artifacts"]), "]")
+    if out.get("self_check"):
+        print(f"[self-check flagged {len(out['self_check'])} issue(s)]")
 
 if DO_INTERACTIVE:
     print("\nInteractive mode. Empty line or 'quit' to exit.")
@@ -559,9 +605,11 @@ MD_OUTRO = r"""## What to change to get real (non-toy) results
 
 ```
 artifacts/rul_fit.png               predicted vs actual + validation curve
+artifacts/rul_uncertainty.png       MC-dropout spread + conformal intervals
 artifacts/rul_FD001_<size>.pt       checkpoint (only when QUICK=False)
 artifacts/models/engine_*.stl/.obj/.png
 artifacts/models/notebooky-1.stl/.obj/.png
+artifacts/models/aerospike_*.stl/.obj/.png
 artifacts/warp_slice.png            ρ_E field of the bubble
 artifacts/warp_scaling.png          energy bill vs speed
 artifacts/agent/…                   anything the chat agent designed
@@ -578,7 +626,11 @@ artifacts/agent/…                   anything the chat agent designed
 | dry mass | empirical correlation anchored on 3 engines | ±30 % |
 | static margin | Barrowman, subsonic | good for ranking, not for flight |
 | RUL | transformer on C-MAPSS windows | RMSE ~12-16 on real FD001 |
-| warp energy | ADM Hamiltonian constraint for the Alcubierre metric | the *conclusion* (negative energy, absurd scale) is robust; the prefactor is O(1) |
+| RUL interval | MC dropout + split conformal | coverage is *measured*, not assumed — it under-covers on a weak model |
+| transfer | FD002 -> FD001, vs a from-scratch baseline | RMSE and the NASA score can disagree; both are printed |
+| generative design | gradient ascent in the surrogate + physics polish | every reported design is re-simulated; the search can only move inside the sampled box |
+| aerospike geometry | truncated ideal plug, PM turning | contour is 1-D ideal: no viscous correction, no base-pressure model, so *thrust* is not claimed, only shape |
+| warp energy | ADM Hamiltonian constraint for the Alcubierre metric | the *conclusion* (negative energy, absurd scale) is robust; the prefactor is O(1) **and shape-dependent (~30x)** |
 
 ## Sources
 
@@ -591,11 +643,400 @@ artifacts/agent/…                   anything the chat agent designed
 * Barrowman, *The practical calculation of the aerodynamic characteristics of slender finned vehicles*, NASA TM X-73545 (1966).
 * Sutton & Biblarz, *Rocket Propulsion Elements* — the 0-D cycle and Rao nozzle relations.
 * LEAP 71 / Noyron published material on computational engineering models (the *loop* reproduced in §4; not their weights).
+* Gal & Ghahramani, *Dropout as a Bayesian approximation*, ICML 2016 — MC-dropout.
+* Lei, G'Sell, Rinaldo, Tibshirani & Wasserman, *Distribution-free predictive inference for regression*, JASA 2018 — split conformal.
+* Lakshminarayanan, Pritzel & Blundell, *Simple and scalable predictive uncertainty estimation using deep ensembles*, NeurIPS 2017.
+* Sutton & Biblarz, *Rocket Propulsion Elements* — plug/aerospike nozzles, §3 and §5.
+* Angelino, *Theoretical and experimental investigation of the performance of a plug nozzle*, 1963 (the truncated-plug data).
 
 Nothing here is a flight design, a validated CFD result, or a warp drive. It is a
 runnable lab that computes, plots and *argues* — which is the useful part.
 """
 
+MD_UNC = r"""## 4b · How wrong is the RUL model, per prediction?
+
+RMSE alone does not tell you whether to *trust* a single estimate. Two additions,
+both cheap and both standard practice:
+
+* **MC dropout** — keep dropout on at inference, run the network N times, and take
+  the spread as an epistemic uncertainty (Gal & Ghahramani, 2016).
+* **Split conformal** — calibrate a scalar `q` on the validation split so that
+  `prediction ± q·σ` covers the truth with probability `1-α`, *without* assuming
+  Gaussian errors. This is the distribution-free guarantee (Vovk et al.).
+
+The honest test is coverage on data the calibration never saw."""
+
+CELL_UNC = r'''# ═══════════════════════════════════════════════════════════════════════════
+# 4b. uncertainty: MC dropout + split conformal calibration
+# ═══════════════════════════════════════════════════════════════════════════
+import numpy as np
+import matplotlib.pyplot as plt
+from IPython.display import Image, display
+
+ALPHA = 0.10                                   # target 90 % coverage
+UNC = train.uncertainty_report(rul_model, DATA, RUL,
+                               n_samples=8 if QUICK else 40, device=DEVICE, alpha=ALPHA)
+rul_model.eval()                               # leave MC-dropout mode behind
+
+print(f"target coverage {UNC['target_coverage']:.0%} over {UNC['n']} test windows")
+print(f"  achieved coverage : {UNC['coverage']:.1%}")
+print(f"  mean width        : {UNC['mean_width']:.1f} cycles   (q = {UNC['q']:.2f})")
+print(f"  point RMSE {UNC['point_rmse']:.2f} -> MC-mean RMSE {UNC['coverage_rmse_tradeoff']:.2f}")
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 3.6), dpi=120)
+err = np.abs(UNC["pred_mean"] - DATA.y_test)
+ax[0].scatter(UNC["pred_std"], err, s=10, alpha=0.6)
+ax[0].set_xlabel("MC-dropout sigma [cycles]"); ax[0].set_ylabel("|error|")
+ax[0].set_title(f"sigma vs error  (corr {np.corrcoef(UNC['pred_std'], err)[0, 1]:.2f})")
+ax[0].grid(alpha=0.3)
+order = np.argsort(UNC["pred_std"])[::-1][:120]
+yv, yp, ysd = DATA.y_test[order], UNC["pred_mean"][order], UNC["pred_std"][order]
+ax[1].errorbar(np.arange(len(order)), yp, yerr=UNC["q"] * ysd, fmt=".", ms=3,
+               ecolor="C1", elinewidth=0.8, capsize=0, label="90 % interval")
+ax[1].plot(np.arange(len(order)), yv, "k.", ms=3, label="actual")
+ax[1].set_xlabel("test window (widest sigma first)"); ax[1].set_ylabel("RUL [cycles]")
+ax[1].legend(fontsize=8); ax[1].grid(alpha=0.3)
+fig.tight_layout(); fig.savefig("artifacts/rul_uncertainty.png", bbox_inches="tight")
+display(Image("artifacts/rul_uncertainty.png"))
+
+print("\nread this as: the model knows roughly *where* it is unsure (left), and the")
+print("conformal interval turns that into a number you can act on (right).")
+if UNC["coverage"] < UNC["target_coverage"] - 0.05:
+    print("\nNOTE: under-covered. That is what a weak base model looks like (few epochs,")
+    print("few MC samples). Coverage converges to the target as both improve.")
+'''
+
+MD_TRANSFER = r"""## 4c · Transfer learning across the fleet
+
+FD002/FD004 have six operating conditions, FD001/FD003 one. Pretraining on the
+hard multi-condition set and fine-tuning on the clean one is the standard
+domain-adaptation exercise in the C-MAPSS literature. The comparison that
+matters is against **the same architecture trained from scratch on the target
+with the same budget** — otherwise you are measuring extra epochs, not transfer."""
+
+CELL_TRANSFER = r'''# ═══════════════════════════════════════════════════════════════════════════
+# 4c. transfer learning: FD002 (6 conditions) -> FD001 (1 condition)
+# ═══════════════════════════════════════════════════════════════════════════
+SRC = cmapss.load_subset("FD002", window=DATA.meta.get("window", 32), verbose=False)
+print(f"source {SRC.subset} [{SRC.source}]   target {DATA.subset} [{DATA.source}]")
+if SRC.source != DATA.source:
+    print("(mixing real and synthetic domains would make the delta meaningless)")
+
+def build_small():                     # same factory for every arm of the test
+    return models.build_rul_model(DATA.n_features, size="tiny", rul_max=cmapss.RUL_CAP)
+
+XL = train.TrainConfig(
+    epochs=1 if QUICK else max(3, CFG.epochs // 4),
+    batch_size=128 if QUICK else CFG.batch_size,
+    lr=2e-3, amp=CFG.amp, amp_dtype=CFG.amp_dtype, device=DEVICE,
+    multi_gpu=CFG.n_gpu > 1,
+    patience=1 if QUICK else CFG.patience,
+)
+TR = train.train_transfer(build_small, SRC, DATA, XL, verbose=not QUICK)
+
+table([
+    {"arm": "pretrained on FD002, fine-tuned on FD001",
+     "rmse": round(TR["target"]["test"]["rmse"], 2),
+     "mae": round(TR["target"]["test"]["mae"], 2),
+     "score": round(TR["target"]["test"]["score"], 1)},
+    {"arm": "FD001 from scratch (same budget)",
+     "rmse": round(TR["baseline"]["test"]["rmse"], 2),
+     "mae": round(TR["baseline"]["test"]["mae"], 2),
+     "score": round(TR["baseline"]["test"]["score"], 1)},
+])
+print(f"\nDelta RMSE {TR['improvement_rmse']:+.2f} cycles, "
+      f"Delta score {TR['improvement_score']:+.0f}  (both: positive = transfer helped)")
+if TR["improvement_rmse"] > 0 and TR["improvement_score"] < 0:
+    print("RMSE improves while the NASA score gets worse: the leftover error moved to")
+    print("the expensive side (late-life over-prediction is penalised exponentially).")
+    print("Reporting only the friendlier metric would have hidden that.")
+elif QUICK and TR["improvement_rmse"] > 0:
+    print("both metrics move together - with one epoch per arm this is a direction,")
+    print("not a result.")
+if QUICK:
+    print("QUICK=True: one epoch per arm. Trust the direction, not the magnitude.")
+'''
+
+MD_ENSEMBLE = r"""## 4d · Ensemble surrogates, a feasibility classifier, and *generative* design
+
+Three upgrades over plain random search:
+
+1. **Deep ensemble** (k surrogates, mean ± spread). A single regressor is
+   *confidently wrong* somewhere, and a gradient optimiser finds exactly that
+   point. Averaging members and penalising the spread makes the search prefer
+   designs the ensemble agrees on.
+2. **Feasibility classifier** — predicts P(design closes) so hopeless regions are
+   skipped before paying for a simulation. It never *decides* feasibility; the
+   simulator does.
+3. **Generative design** — instead of sampling and rejecting, walk a batch of
+   latent design vectors uphill on predicted Isp by gradient ascent (Adam), with
+   the constraint violations as softplus penalties. Then re-simulate every
+   survivor and polish the best ones with the real physics.
+
+Two traps this section is written to avoid, both of which produced plausible-looking
+garbage in earlier drafts: (a) differentiating through **numpy** predictions, which
+silently yields no gradient at all, so the optimiser never moves; (b) letting the
+optimiser leave the surrogate's training box, where it "discovers" 527 s methalox."""
+
+CELL_ENSEMBLE = r'''# ═══════════════════════════════════════════════════════════════════════════
+# 4d. ensemble surrogate + feasibility classifier + generative design
+# ═══════════════════════════════════════════════════════════════════════════
+from notebooky.utils import table
+
+# --- deep ensemble --------------------------------------------------------
+members = [design_mod.train_surrogate(DS, epochs=6 if QUICK else 40,
+                                      device=DEVICE, verbose=False)
+           for _ in range(2 if QUICK else 4)]
+ENS = design_mod.EnsembleSurrogate(members)
+acc = ENS.accuracy(DS.x, DS.y)
+print(f"ensemble: {len(members)} members, {ENS.n_params():,} parameters "
+      f"(surrogate RMSE on Isp {acc['isp_vac_s']:.1f} s, wall {acc['t_wall_hot_K']:.0f} K)")
+print("  that is *training* error - it is exactly why every candidate below is")
+print("  re-simulated with the full physics before it is reported\n")
+
+# --- feasibility classifier ----------------------------------------------
+FEASCLF = design_mod.train_feasibility_classifier(
+    DS.x, design_mod.feasibility_labels(DS.results),
+    hidden=128, epochs=200 if QUICK else 600, device=DEVICE)
+print(f"feasibility classifier: train accuracy {FEASCLF['train_accuracy']:.1%} "
+      f"at a base rate of {FEASCLF['base_rate']:.1%} feasible")
+print("  -> it pre-screens; 97 % of the space is infeasible, so this is a filter,")
+print("     not an oracle. The simulator still has the final word.\n")
+
+# --- generative design ---------------------------------------------------
+verified_seeds = [s for s, r in zip(DS.specs, DS.results) if r["feasible"]][:12]
+GEN = design_mod.generative_design(
+    target_thrust_kN=250.0, propellant="methalox", model=ENS,
+    steps=80 if QUICK else 300, lr=0.02,
+    n_restarts=2 if QUICK else 4, batch=64, seeds=verified_seeds, verbose=False,
+)
+print(f"generative: {GEN['n_generated']} latents, {GEN['n_feasible']} feasible after "
+      f"physics verification, {GEN['n_improved_in_refine']} improved by the polish")
+
+rows = []
+for item in (GEN["shortlist"][:5] or [{"result": GEN["best_result"]}]):
+    r = item["result"]
+    rows.append({"Isp_s": round(r["isp_vac_s"], 1), "pc_MPa": round(r["pc_MPa"], 1),
+                 "eps": round(r["eps"], 0), "wall_K": round(r["t_wall_hot_K"]),
+                 "channels": r["n_channels"], "mass_kg": round(r["mass_kg"]),
+                 "feasible": r["feasible"]})
+table(rows)
+distinct = {(round(r["pc_MPa"], 1), round(r["eps"])) for r in rows}
+if len(rows) > 1 and len(distinct) < len(rows):
+    print(f"({len(distinct)} distinct operating point(s) in {len(rows)} rows: the ensemble's")
+    print(" optimum is one basin, so the survivors differ only in cooling detail - that")
+    print(" is convergence, not a bug, but it is also why the final polish matters.)")
+
+print(f"\n4  random search : Isp {results['methalox']['best_result']['isp_vac_s']:.1f} s "
+      f"({results['methalox']['n_verified']} verified simulations)")
+print(f"4d generative    : Isp {GEN['best_result']['isp_vac_s']:.1f} s "
+      f"({GEN['n_generated']} verified + physics polish)")
+print("both are simulated numbers, so they are comparable: the generative path spends")
+print("its simulations walking downhill in constraint space instead of sampling it.\n")
+
+# hydrolox as a calibration anchor: this is the RL10's operating point
+GEN_H2 = design_mod.generative_design(
+    target_thrust_kN=250.0, propellant="hydrolox", model=ENS,
+    steps=80 if QUICK else 300, lr=0.02, n_restarts=1 if QUICK else 2,
+    batch=64, seeds=verified_seeds, verbose=False)
+b2 = GEN_H2["best_result"]
+print(f"hydrolox: {GEN_H2['n_feasible']}/{GEN_H2['n_generated']} feasible, best Isp "
+      f"{b2['isp_vac_s']:.1f} s at {b2['pc_MPa']:.1f} MPa, eps {b2['eps']:.0f}")
+print("RL10 (same propellants, same thrust class) publishes ~465 s - the calibration")
+print("check for the whole section 4 stack.\n")
+
+# kerolox: an honest failure, kept in on purpose
+GEN_RP1 = design_mod.generative_design(
+    target_thrust_kN=250.0, propellant="kerolox", model=ENS,
+    steps=40 if QUICK else 150, lr=0.02, n_restarts=1, batch=32,
+    seeds=verified_seeds, verbose=False)
+print(f"kerolox: {GEN_RP1['n_feasible']}/{GEN_RP1['n_generated']} feasible, hot wall "
+      f"{GEN_RP1['best_result']['t_wall_hot_K']:.0f} K vs GRCop-42's 900 K limit")
+print("That is NOT a claim that kerolox cannot be cooled at 250 kN (Merlin-1D is")
+print("proof it can). This single-pass regen model lands a few hundred K high on")
+print("wall temperature - inside its own stated error bar - and the constraint")
+print("check refuses to paper over it. Fix the model, not the threshold.")
+'''
+
+MD_AERO = r"""## 5b · Aerospike plug nozzle — truncated ideal contour
+
+A bell trades altitude performance for a fixed expansion ratio. A plug (aerospike)
+lets the exhaust adjust to ambient pressure, which is why it keeps reappearing in
+single-stage-to-orbit studies. The geometry here is the *truncated ideal plug*:
+
+* the throat is the **annulus** between the cowl and the plug,
+* the plug surface turns the flow through the Prandtl–Meyer angle
+  `ν(Me) − ν(M_local)`,
+* real plugs are cut off at 30-50 % of the design area ratio (the base pressure
+  recovers part of the loss) — the `eps_at_truncation` field reports where yours
+  was cut, and the length should land at 30-50 % of the equivalent bell.
+
+Getting this wrong is easy and instructive: a 4° cutoff angle produced a 3.1 m plug
+for a 366 mm cowl — twice the bell length, and physically a near-straight cone. The
+cutoff is a *design decision*, so it is an explicit parameter, not an afterthought."""
+
+CELL_AERO = r'''# ═══════════════════════════════════════════════════════════════════════════
+# 5b. aerospike plug nozzle: contour, mesh, export
+# ═══════════════════════════════════════════════════════════════════════════
+import os
+from notebooky import geometry as geo
+from notebooky.engine import EngineSpec
+
+rows = []
+for eps in (15, 25, 60):
+    sp = EngineSpec(propellant="methalox", thrust_kN=250.0, pc_MPa=8.0,
+                    eps=eps, wall_mm=0.8)
+    pr = geo.aerospike_contour(sp)
+    bell = pr["sim"]["l_nozzle_m"]
+    rows.append({"design_eps": eps, "R_cowl_m": round(pr["r_cowl"], 3),
+                 "plug_L_m": round(pr["length"], 3), "bell_L_m": round(bell, 2),
+                 "L_over_bell": round(pr["length"] / bell, 2),
+                 "cut_at_eps": round(pr["eps_at_truncation"], 1),
+                 "Me": round(pr["sim"]["exit_mach"], 2),
+                 "nu_exit_deg": round(pr["theta_exit_deg"], 0)})
+table(rows)
+print("rule of thumb: plug length ~30-50 % of the equal-eps bell, cut at 30-60 % of")
+print("the design area ratio. Compare the columns above before trusting a shape.\n")
+
+AERO = geo.export_aerospike(
+    EngineSpec(propellant="methalox", thrust_kN=250.0, pc_MPa=8.0, eps=25, wall_mm=0.8),
+    "artifacts/models", n_theta=64)
+print("mesh:", AERO["stats"])
+print(f"  bbox {['%.2f' % b for b in AERO['stats']['bbox_m']]} m")
+for key in ("stl", "obj"):
+    if key in AERO:
+        print(f"  {key}: {AERO[key]} ({os.path.getsize(AERO[key])/1024:.0f} kB)")
+display(Image(AERO["png"]))
+'''
+
+MD_WARP2 = r"""## 6b · Shape is a design variable — and the mass-budget question
+
+The source term is quadratic in `f'(r)`, so changing the shape function moves the
+energy bill by orders of magnitude without changing the conclusion. That is why the
+warp-drive literature argues about profiles rather than only about sign.
+
+Then the question an engineer actually asks: **how fast can a given amount of exotic
+mass take you?** Inverting `M = v²R²/(12GΔ)` gives `v_max = sqrt(12 G Δ M / R²)`, so
+1 kg buys nothing, and a Jupiter of exotic matter is a few percent of light speed at
+100 m radius."""
+
+CELL_WARP2 = r'''# ═══════════════════════════════════════════════════════════════════════════
+# 6b. shape sensitivity, mass budget, and a real destination
+# ═══════════════════════════════════════════════════════════════════════════
+from notebooky.utils import table
+
+print("same bubble (v = 1c, R = 100 m, 1 m wall), three shape functions:\n")
+table([{"shape": r["shape"],
+        "mass_kg": f"{r['mass_kg']:.2e}",
+        "solar_masses": f"{r['solar_masses']:.2e}"}
+       for r in warp.shape_comparison(warp.C, 100.0, 1.0)])
+print("-> the sign never changes; the magnitude moves by ~30x. Quote the shape when")
+print("   you quote the mass, or the number means nothing.\n")
+
+rows = []
+for name, m in (("1 kg of exotic matter", 1.0),
+                ("Jupiter (1.9e27 kg)", 1.898e27),
+                ("the Sun (2e30 kg)", 1.989e30)):
+    b = warp.budget_analysis(m, R=100.0, delta=1.0)
+    rows.append({"budget": name, "v_max_over_c": f"{b['v_max_over_c']:.3e}",
+                 "R_max_at_1c_m": f"{b['R_max_m_at_1c']:.3e}"})
+table(rows)
+print("R = 100 m is the hard part: v_max falls as 1/R, so a bigger bubble is cheaper")
+print("in mass but needs more of it - the trade the metric forces on you.\n")
+
+for vc in (0.1, 0.5, 1.0):
+    trip = warp.trip_analysis(distance_ly=4.24, v_over_c=vc, R=100.0, delta=1.0)
+    print(f"Proxima Centauri at {vc:.0%}c: {trip['trip_years']:.1f} years, energy "
+          f"{trip['energy_J']:+.2e} J, exotic mass {trip['solar_masses']:+.2e} M_sun")
+print("\n" + trip["note"])
+'''
+
+MD_AUDIT = r"""## 7 · Critique & fix: the agent audits a design
+
+v15 asked an LLM to "find the flaws in this theory". That is unreviewable. Here the
+critique is a search: simulate the design, score the violations by severity, try
+every single-parameter repair, keep only those that **strictly** lower the severity,
+and re-simulate after each accepted move. A repair that keeps every warning but
+nudges Isp up is not a repair, and the weighted penalty refuses to pretend otherwise.
+
+When nothing closes it says so — and says which architecture *would* be needed."""
+
+CELL_AUDIT = r'''# ═══════════════════════════════════════════════════════════════════════════
+# 7. audit: critique a design, then repair it with verified moves
+# ═══════════════════════════════════════════════════════════════════════════
+from notebooky.agent import Agent
+
+AUD = Agent(quick=QUICK, verbose=False)      # a second, throw-away agent
+for q in ("audit a 250 kN methalox engine at 8 MPa eps 25",
+          "critique a 120 kN kerolox engine at 6 MPa, eps 40"):
+    print("\n" + "=" * 78)
+    print("You:", q)
+    print("-" * 78)
+    print(AUD.chat(q)["reply"])
+
+print("\nevery suggested change above was simulated before it was accepted, and the")
+print("repairs that could not close the design were admitted rather than hidden.")
+'''
+
+MD_DEVICES = r"""## 0b · Every GPU: NVIDIA, AMD, Apple, Intel — and the big ones
+
+`HARDWARE_MODE = "AUTO"` does not ask "is there CUDA?"; it asks *which accelerator*
+and *how much memory*, then picks a tier. Vendors differ mostly in ways that bite
+silently, so the adaptation lives in one place (`notebooky/devices.py`):
+
+| backend | how torch reports it | amp dtype | scaler | notes |
+|---|---|---|---|---|
+| NVIDIA CUDA | `torch.cuda`, no HIP | fp16 (or bf16) | yes | TF32 matmul + cudnn.benchmark |
+| AMD ROCm | `torch.cuda` **with** `torch.version.hip` | fp16 | yes | same API, *no* TF32 flags |
+| Apple MPS | `torch.backends.mps` | fp32 | no | unified memory, `num_workers=0` |
+| Intel XPU | `torch.xpu` | bf16 | no | bf16 needs no gradient scaler |
+| CPU | always | fp32 | no | threads pinned to the core count |
+
+Tiers by total accelerator memory: **≥60 GB** → 313 M params (`modelscope-gpu-80g`),
+**40-59** → `gpu-48g`, **20-39** → 63 M (`modelscope-gpu-24g`), **13-19** → `t4`,
+**<13** → `gpu-8g`. Multi-GPU boxes keep the same tier and add `n_gpu > 1`
+(`TrainConfig(multi_gpu=True)` wraps the model in `DataParallel`)."""
+
+CELL_DEVICES = r'''# ═══════════════════════════════════════════════════════════════════════════
+# 0b. every GPU: detection, tier selection, mixed-precision policy
+# ═══════════════════════════════════════════════════════════════════════════
+from dataclasses import replace
+from notebooky import devices, presets
+from notebooky.train import TrainConfig, amp_config_for
+from notebooky.utils import table
+
+DEV = devices.detect()
+print(f"this machine: {DEV.label}")
+print(f"  device_type={DEV.device_type}  backend={DEV.backend}  vendor={DEV.vendor}  "
+      f"amp_dtype={DEV.amp_dtype}  count={DEV.count}")
+
+PARAMS = {"tiny": 0.1, "base": 0.7, "large": 11.0, "xl": 63.0, "xxl": 313.0}
+print("\ntier table (vendor-agnostic):")
+table([{"tier": p.name, "device": p.device, "model": p.model_size,
+        "params_M": PARAMS[p.model_size], "batch": p.batch_size, "amp": p.amp}
+       for p in presets.PRESETS.values() if p.name != "cpu-tiny"])
+
+# What the *same* request becomes on each backend. This is the part that used to be
+# silently wrong: `if device == "cuda"` turned AMP off on MPS/XPU, and GradScaler
+# was constructed for "cuda" regardless of what the machine actually had.
+print("\nmixed-precision policy per backend:")
+DTYPE = {"cuda": "float16", "rocm": "float16", "mps": "float32",
+         "xpu": "bfloat16", "cpu": "float32"}
+rows = []
+for backend in ("cuda", "rocm", "mps", "xpu", "cpu"):
+    probe = replace(DEV, backend=backend, device_type=backend, amp_dtype=DTYPE[backend])
+    on, dtype = amp_config_for(probe.device_type,
+                               TrainConfig(amp=True, amp_dtype=probe.amp_dtype))
+    rows.append({"backend": backend, "device_type": probe.device_type,
+                 "autocast": on, "dtype": dtype or "-",
+                 "grad_scaler": devices.needs_scaler(dtype, backend)})
+table(rows)
+
+print(f"\nselected preset: {CFG.name} on {CFG.device} ({CFG.backend}), "
+      f"amp={CFG.amp}/{CFG.amp_dtype}, n_gpu={CFG.n_gpu}")
+print("QUICK=True keeps the tiny model but still runs on the accelerator, so a")
+print("broken CUDA/ROCm/MPS/XPU install cannot hide behind a silent CPU fallback.")
+'''
 
 def code(src: str) -> nbf.NotebookNode:
     return nbf.v4.new_code_cell(src.strip("\n"))
@@ -605,15 +1046,66 @@ def md(src: str) -> nbf.NotebookNode:
     return nbf.v4.new_markdown_cell(src.strip("\n"))
 
 
+MD_SINGLE = r"""## This notebook is self-contained (one file)
+
+The `notebooky` package lives **inside this notebook**: the next cells are
+`%%writefile` cells that materialise `_notebooky_pkg/notebooky/*.py` next to the
+notebook on first run. Nothing is downloaded and no repo checkout is required — you
+can drop this `.ipynb` on ModelScope, Colab or a laptop and Run All.
+
+* If you *do* have the repo (the folder with `notebooky/` in it), the setup cell
+  prefers that copy and the `%%writefile` cells are harmless.
+* The cells are ordinary Python, so you can read and edit the physics directly in the
+  notebook. Re-running them is idempotent.
+"""
+
+CELL_BOOTSTRAP = r"""# ═══════════════════════════════════════════════════════════════════════════
+# 0a. PACKAGE BOOTSTRAP — the cells after this one write the package to disk
+# ═══════════════════════════════════════════════════════════════════════════
+# Nothing to install: `notebooky` is delivered *inside* this notebook as
+# %%writefile cells (one per module). This cell just creates the folder and puts it
+# on sys.path. If you have the repo checked out, the setup cell will prefer that
+# copy instead — same code either way.
+import pathlib, sys
+
+PKG_PARENT = pathlib.Path("_notebooky_pkg")
+PKG_DIR = PKG_PARENT / "notebooky"
+PKG_DIR.mkdir(parents=True, exist_ok=True)
+if str(PKG_PARENT.resolve()) not in sys.path:
+    sys.path.insert(0, str(PKG_PARENT.resolve()))
+print(f"package dir: {PKG_DIR.resolve()}")
+print("the following 11 cells are the package; run them once (or just Run All)")
+"""
+
+
+def package_cells() -> list:
+    """Read `notebooky/*.py` and turn each module into a `%%writefile` cell."""
+    pkg = Path(__file__).resolve().parent.parent / "notebooky"
+    files = sorted(pkg.glob("*.py"), key=lambda f: (f.name != "__init__.py", f.name))
+    cells = [md(MD_SINGLE), code(CELL_BOOTSTRAP)]
+    total = 0
+    for f in files:
+        src = f.read_text()
+        total += len(src)
+        cells.append(code(f"%%writefile _notebooky_pkg/notebooky/{f.name}\n" + src))
+    print(f"  embedded {len(files)} modules, {total/1024:.0f} kB of package source")
+    return cells
+
+
+
 def build() -> Path:
     nb = nbf.v4.new_notebook()
     nb.cells = [
         md(MD_INTRO),
+    ] + package_cells() + [
+        md("---\n## 0 · Runtime: T4 / ModelScope 8 vCPU · 32 GB / ModelScope GPU"),
         md("## 0 · Runtime: T4 / ModelScope 8 vCPU · 32 GB / ModelScope GPU"),
         code(CELL_SETUP),
+        md(MD_DEVICES),
+        code(CELL_DEVICES),
         md("## 1 · Chat router\n"
            "The v15 router, dressed for bigger hardware. On this tiny corpus it reaches\n"
-           "~70 % on *unseen* phrasings — which is why the agent in §7 uses a\n"
+           "~70 % on *unseen* phrasings — which is why the agent in §8 uses a\n"
            "deterministic parser by default and treats this net as the learned option."),
         code(CELL_INTENT),
         md("## 2 · Vision (toy, labelled as such)"),
@@ -623,11 +1115,23 @@ def build() -> Path:
         code(CELL_CMAPSS),
         md("## 4 · Noyron-style design loop"),
         code(CELL_DESIGN),
+        md(MD_UNC),
+        code(CELL_UNC),
+        md(MD_TRANSFER),
+        code(CELL_TRANSFER),
+        md(MD_ENSEMBLE),
+        code(CELL_ENSEMBLE),
         md("## 5 · 3D CAD: engine + launch vehicle"),
         code(CELL_3D),
+        md(MD_AERO),
+        code(CELL_AERO),
         md("## 6 · Warp drive: the bill"),
         code(CELL_WARP),
-        md("## 7 · Agentic chat"),
+        md(MD_WARP2),
+        code(CELL_WARP2),
+        md(MD_AUDIT),
+        code(CELL_AUDIT),
+        md("## 8 · Agentic chat"),
         code(CELL_AGENT),
         md(MD_OUTRO),
     ]

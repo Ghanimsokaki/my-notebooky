@@ -30,3 +30,4 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+_notebooky_pkg/

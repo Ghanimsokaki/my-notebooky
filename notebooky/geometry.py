@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .engine import EngineSpec, simulate_engine
+from .engine import EngineSpec, mach_from_area_ratio, simulate_engine
 
 
 # --------------------------------------------------------------------------- #
@@ -492,3 +492,133 @@ def export_vehicle(veh: VehicleSpec, outdir: str | Path, n_theta: int = 96,
         "engine_physics": vm["engine"]["profile"]["sim"],
         "spec": veh,
     }
+
+
+# --------------------------------------------------------------------------- #
+# aerospike (plug) nozzle — Prandtl-Meyer contour, altitude compensating
+# --------------------------------------------------------------------------- #
+def prandtl_meyer(M: float, gamma: float = 1.14) -> float:
+    """Prandtl-Meyer function ν(M) in radians."""
+    M = max(M, 1.0)
+    g = (gamma + 1.0) / (gamma - 1.0)
+    return np.sqrt(g) * np.arctan(np.sqrt((M * M - 1.0) / g)) - np.arctan(np.sqrt(M * M - 1.0))
+
+
+def aerospike_contour(spec: EngineSpec, n: int = 120) -> dict:
+    """Approximate ideal plug contour for a toroidal aerospike.
+
+    Method (documented approximation, not a full method of characteristics):
+
+    * at each station the annulus area between the fixed cowl radius and the plug
+      equals the isentropic area for the local Mach number;
+    * the plug surface turns the flow by the local Prandtl-Meyer angle ν(M),
+      so ``dx = -dr / tan(ν(M))``;
+    * the plug is truncated where it reaches the axis (or where ε is met).
+
+    This is the classic "ideal plug contour" construction used for conceptual
+    studies; it ignores the throat arc, the base region and viscous effects.
+    """
+    res = simulate_engine(spec)
+    rt = res["d_throat_m"] / 2.0
+    at = np.pi * rt * rt
+    gamma = 1.14 if spec.propellant == "kerolox" else (
+        1.13 if spec.propellant == "methalox" else 1.20)
+
+    # The cowl is a constant-radius lip at the *exit* radius; the plug tapers
+    # from a thin annular throat down to the axis. So:
+    #   exit annulus  π·r_cowl²        = ε·A_t          -> r_cowl
+    #   throat annulus π(r_cowl²-r_p²) = A_t            -> r_plug(throat)
+    r_cowl = float(np.sqrt(spec.eps * at / np.pi))
+    r_plug_t = float(np.sqrt(max(r_cowl ** 2 - at / np.pi, 1e-6)))
+
+    me = mach_from_area_ratio(spec.eps, gamma)
+    nu_e = prandtl_meyer(me, gamma)
+
+    # Truncated ideal contour: march from the throat to the tip. At each plug
+    # radius the annulus area fixes the local Mach; the surface turns by
+    #   theta(M) = nu(Me) - nu(M)
+    # measured from the axis, so it is steep at the throat and parallel to the
+    # axis at the exit. Real designs truncate the plug before theta -> 0 (a
+    # perfectly sharp tip would be infinitely long), hence theta_min.
+    r_stations = np.linspace(r_plug_t, 0.02 * r_plug_t, n)
+    xs, rs = [0.0], [float(r_stations[0])]
+    theta_min = np.radians(12.0)      # truncation: real plugs are cut short
+    theta_max = np.radians(72.0)
+    eps_at_cut = 1.0
+    for r_local in r_stations[1:]:
+        area = np.pi * max(r_cowl ** 2 - r_local ** 2, 1e-9)
+        ar = max(area / at, 1.0)
+        m_loc = mach_from_area_ratio(ar, gamma)
+        theta_raw = nu_e - prandtl_meyer(m_loc, gamma)
+        if theta_raw < theta_min:      # stop: this is where the plug is cut off
+            break
+        theta = float(np.clip(theta_raw, theta_min, theta_max))
+        dr = float(r_local) - rs[-1]
+        dx = -dr / np.tan(theta)
+        xs.append(xs[-1] + dx)
+        rs.append(float(r_local))
+        eps_at_cut = ar
+
+    xs, rs = np.asarray(xs), np.asarray(rs)
+    return {
+        "x": xs, "r": rs, "r_cowl": r_cowl, "r_plug_throat": r_plug_t,
+        "length": float(xs[-1] - xs[0]), "exit_mach": float(me),
+        "theta_exit_deg": float(np.degrees(nu_e)),
+        "truncated": True,
+        "eps_at_truncation": float(eps_at_cut),
+        "base_radius": float(rs[-1]),
+        "sim": res,
+    }
+
+
+def aerospike_mesh(spec: EngineSpec, n_theta: int = 96, n_profile: int = 120) -> dict:
+    """Cowl + plug + annular chamber as named parts."""
+    prof = aerospike_contour(spec, n=n_profile)
+    xs, rs = prof["x"], prof["r"]
+    r_cowl = prof["r_cowl"]
+    res = prof["sim"]
+    l_ch = max(res["l_chamber_m"], 0.15)
+    t = spec.wall_mm / 1000.0
+
+    parts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    # plug: revolve the contour, close the base
+    vp, tp = revolve(xs, rs, n_theta)
+    ang = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
+    ring = np.column_stack([np.full(n_theta, xs[-1]),
+                            rs[-1] * np.cos(ang), rs[-1] * np.sin(ang)])
+    centre = np.array([[xs[-1], 0.0, 0.0]])
+    off = len(vp)
+    vp = np.vstack([vp, ring, centre])
+    cap = [[off + j, off + (j + 1) % n_theta, off + n_theta] for j in range(n_theta)]
+    parts["plug"] = (vp, np.vstack([tp, np.asarray(cap, dtype=np.int64)]))
+
+    # cowl: constant-radius lip, ending just past the throat plane
+    x_out = np.array([-l_ch, -0.02 * prof["length"], 0.05 * prof["length"]])
+    r_out = np.array([r_cowl + 2 * t, r_cowl + 2 * t, r_cowl + 2 * t])
+    x_in = x_out.copy()
+    r_in = np.array([r_cowl, r_cowl, r_cowl])
+    parts["cowl"] = shell_from_profiles(x_out, r_out, x_in, r_in, n_theta)
+
+    verts, tris = merge(*parts.values())
+    return {"name": f"aerospike_{spec.propellant}_{int(spec.thrust_kN)}kN",
+            "parts": parts, "verts": verts, "tris": tris,
+            "stats": mesh_stats(verts, tris), "profile": prof, "spec": spec}
+
+
+def export_aerospike(spec: EngineSpec, outdir: str | Path, n_theta: int = 72) -> dict:
+    out = Path(outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    am = aerospike_mesh(spec, n_theta=n_theta)
+    base = out / am["name"]
+    stl = write_stl(f"{base}.stl", am["verts"], am["tris"], am["name"])
+    obj = write_obj(f"{base}.obj", am["verts"], am["tris"], am["name"])
+    view = aerospike_mesh(spec, n_theta=48, n_profile=80)
+    png = render(view["parts"], f"{base}.png",
+                 title=f"aerospike plug nozzle — {spec.thrust_kN:.0f} kN, ε {spec.eps:.0f} "
+                       f"(plug truncated at ε≈{am['profile']['eps_at_truncation']:.0f})",
+                 elev=10, azim=-100)
+    return {"name": am["name"], "stl": stl, "obj": obj, "png": png,
+            "stats": am["stats"], "profile": {k: v for k, v in am["profile"].items()
+                                              if k != "sim"},
+            "physics": am["profile"]["sim"], "spec": spec.to_dict()}

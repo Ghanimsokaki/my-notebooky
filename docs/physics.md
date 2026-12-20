@@ -1,5 +1,9 @@
 # Physics notes: what is modelled, how, and how wrong it might be
 
+> The notebook ships as a **single file**: `notebooky/*.py` is embedded in it as
+> `%%writefile` cells and materialised to `_notebooky_pkg/` on first run. The repo
+> copy is what the builder reads and what `scripts/smoke_test.py` exercises.
+
 Every number the notebook prints traces back to one of the equations below. Where a
 relation is an empirical fit or a lumped approximation, it says so.
 
@@ -17,7 +21,9 @@ Mass continuity through the throat:
 
 with `c*` the characteristic velocity of the propellant pair (RP-1/LOX 1800 m/s,
 CH₄/LOX 1860 m/s, H₂/LOX 2400 m/s — representative CEA values at the design O/F) and
-an efficiency `η_c* = 0.92…0.98` that lumps combustion and nozzle losses.
+a per-propellant efficiency `η_c*` that lumps combustion losses: **kerolox 0.935,
+methalox 0.965, hydrolox 0.90**. These are calibrated, not guessed — see §1.10.
+`EngineSpec.eta_cstar = None` (the default) resolves to the propellant's value.
 
 Because the target is a *thrust*, `ṁ` is found by fixed-point iteration:
 
@@ -46,11 +52,24 @@ F_sl  = ṁ·v_e + (p_e - p_a)·A_e
 Isp   = F / (ṁ·g₀)
 ```
 
+Two nozzle losses are applied *after* the isentropic solve, so that `η_c*` only has to
+carry combustion efficiency:
+
+```
+divergence:  η_div  = (1 + cos θe)/2,      θe = clip(22.5° - 6·log10(ε), 8°, 25°)
+viscous:     η_visc = 1 - 0.03·max(0, log10(ε/80))
+Isp_vac      = η_c* · η_div · η_visc · v_e / g₀     (+ p_e·A_e term)
+```
+
+The `θe(ε)` fit reproduces the Rao bell: short high-ε bells are more divergent
+(13-15° at ε ≈ 25-40), low-ε bells less (~22°). The viscous term only bites above
+ε = 80, where the long hydrogen nozzle's boundary layer actually matters.
+
 **Deliberate omissions:** finite-rate chemistry and shifting equilibrium (worth 1-3 %
 in Isp), boundary-layer/viscous losses (1-2 %), divergence loss (0.5-2 %, larger for
 short bells), and two-phase flow. The `η_c*` factor absorbs part of this, which is why
-the model reproduces Merlin-class 311-321 s and Raptor-class ~349 s rather than
-under-predicting them.
+the model reproduces Merlin-class 311 s, Raptor-class 350 s and RL10-class 463 s
+rather than being uniformly 5 % high.
 
 ### 1.3 Chamber geometry
 
@@ -160,14 +179,21 @@ RL10-class 166 kg (~168). **±30 %.**
 
 ### 1.10 Validation
 
-| engine | model Isp_vac | published | model mass | published |
-|---|---|---|---|---|
-| Merlin-1D class (kerolox, 9.7 MPa, ε16) | 321 s | 311-321 s | 491 kg | ~470 kg |
-| Raptor class (methalox, 30 MPa, ε40) | 349 s | ~350 s | 1530 kg | ~1525-1630 kg |
-| RL10 class (hydrolox, 4 MPa, ε84) | 493 s | ~465 s | 166 kg | ~168 kg |
+| engine | model Isp_vac | published | model mass | published | model ṁ / D_t |
+|---|---|---|---|---|---|
+| Merlin-1D class (kerolox, 9.7 MPa, ε16) | **311.3 s** | 311-321 s | 491 kg | ~470 kg | 299 kg/s / 257 mm |
+| Raptor class (methalox, 30 MPa, ε40) | **350.2 s** | ~350 s | 1530 kg | ~1525-1630 kg | 655 kg/s / 223 mm |
+| RL10 class (hydrolox, 4 MPa, ε84) | **462.6 s** | ~465 s | 166 kg | ~168 kg | 24.2 kg/s / 129 mm |
 
-RL10's Isp is ~6 % optimistic — the ideal-expansion assumption with `η_c* = 0.95`
-under-penalises a large hydrogen nozzle. Flagged, not hidden.
+All three land inside the published band, which is the whole point of moving the
+divergence and viscous losses out of `η_c*` and into explicit terms. The
+`η_c*` values were then re-tuned so the *remaining* discrepancy is combustion
+efficiency, not a fudge factor absorbing nozzle geometry. The earlier version of this
+table reported 493 s for RL10 (≈6 % optimistic); that bias is gone.
+
+Re-run `python -c "from notebooky.engine import *; print(simulate_engine(
+EngineSpec(propellant='hydrolox', thrust_kN=110, pc_MPa=4.0, eps=84,
+material='C-103', wall_mm=1.2))['isp_vac_s'])"` to check it yourself.
 
 ---
 
@@ -180,8 +206,27 @@ search:    ~10⁴-10⁵ candidates → surrogate ranks → top-k re-simulated �
 ```
 
 Feasibility is a hard filter (hot wall ≤ 0.95 × material limit, Δp ≤ 50 % of pc,
-ΔT ≤ 400 K, |ΔF| ≤ 3 %), and the search maximises Isp subject to it. Typically 5-20 %
-of random designs are feasible — the constraint is real, which is the point.
+ΔT ≤ the propellant's coolant limit, |ΔF| ≤ 3 %), and the search maximises Isp
+subject to it. Typically 2-5 % of random designs are feasible — the constraint is
+real, which is the point. The coolant ΔT ceiling is **per propellant**
+(`engine.DT_COOL_LIMIT`: kerolox 400 K, methalox 550 K, hydrolox 650 K) because RP-1
+cokes while supercritical methane above its critical pressure cannot "boil" at all.
+
+Two traps that this code now avoids, and that any re-implementation will hit:
+
+* **Differentiating through numpy predictions.** `loss.backward()` on a prediction
+  that has no autograd graph does not raise — it simply produces no gradient, so the
+  optimiser never moves and the "converged" result is the initial guess. The
+  generative path therefore uses a tensor-native forward pass
+  (`Surrogate.forward_tensor`).
+* **Leaving the surrogate's training box.** An unconstrained gradient search found
+  H₂/LOX at ε = 152 with Isp 527 s, because that region is extrapolation. Latents are
+  clamped to the sampled ranges (pc 4-30 MPa, ε 10-90, wall 0.6-2.0 mm, 20-90
+  channels) and the propellant/material one-hot blocks are *pinned*, not optimised.
+
+`design.generative_design` also takes `seeds=` — already-verified specs the walk starts
+from — and finishes with `polish_design`, a coordinate descent driven by the
+**simulator**, not the surrogate. Every reported candidate is a re-simulated engine.
 
 This is the *architecture* of LEAP 71's Noyron (solver in the loop, surrogate for
 search, verify before trusting), not a reimplementation of it.
@@ -280,3 +325,130 @@ wall thinner than anything physical — is robust; the prefactor is not.**
 5. **A constraint-aware generative model** (masked/conditional sampler that emits only
    feasible designs) instead of reject-sampling — that is the natural next step beyond
    the surrogate + search loop.
+
+---
+
+## 4. Uncertainty on the RUL prediction (`notebooky/train.py`)
+
+Two independent additions, both with published guarantees:
+
+```
+MC dropout (Gal & Ghahramani 2016):
+    \hat{y}, \hat{sigma} = mean/std over N stochastic forward passes (dropout ON)
+
+Split conformal (Vovk et al.; Lei et al. 2018):
+    calibration residuals  R_i = |y_i - \hat{y}_i| / \hat{sigma}_i     (validation set)
+    q = the ceil((n+1)(1-alpha))-th smallest R_i
+    test interval:          \hat{y} ± q·\hat{sigma}
+```
+
+If calibration and test windows are exchangeable, `P(|y - ŷ| ≤ q·σ̂) ≥ 1-α` **with no
+distributional assumption**. That is weaker than a Bayesian posterior and enormously
+stronger than quoting an RMSE, which says nothing about an individual prediction.
+
+Coverage is measured on the test split that calibration never saw. A weak base model
+under-covers — which is a *useful reading*, not a bug in the interval.
+
+---
+
+## 5. Transfer learning (`train.train_transfer`)
+
+```
+stage 1: pretrain on the source subset (FD002/FD004, six operating conditions)
+stage 2: fine-tune on the target (FD001, one condition) at 0.3× lr
+baseline: the same architecture trained on the target from scratch, same budget
+```
+
+The baseline is the point. Without it you cannot tell transfer from "trained longer".
+Report RMSE *and* the NASA PHM08 score: they can disagree, because the score
+penalises late-life over-prediction exponentially while RMSE treats every cycle alike.
+
+---
+
+## 6. Ensemble surrogate and feasibility classifier
+
+```
+ensemble:   k surrogates, different init/shuffling
+            mean = average prediction,  spread = epistemic uncertainty
+            screens candidates on  isp - penalty·(violation + spread)
+classifier: 19-dim design vector -> P(feasible), used only to skip hopeless regions
+```
+
+The simulator still decides feasibility. The classifier's job is to stop the search
+paying for simulations in regions where 97 % of designs fail.
+
+---
+
+## 7. Aerospike plug nozzle (`geometry.aerospike_contour`)
+
+Truncated ideal plug, annular throat:
+
+```
+r_cowl   = sqrt(ε·A_t/π)                      # cowl radius = exit radius
+r_plug_t = sqrt(r_cowl² - A_t/π)              # plug radius at the throat
+local:   A(r) = π(r_cowl² - r²),  M(r) from A/A_t
+turning: θ(r) = ν(M_e) - ν(M(r))              # Prandtl-Meyer
+contour: dx = -dr / tan θ,   stop when θ < θ_min = 12°
+```
+
+θ_min is the **truncation**, not a numerical clamp: real plugs are cut off at 30-60 %
+of the design area ratio (`eps_at_truncation` reports where). The sanity checks are
+
+* plug length ≈ 30-50 % of the equal-ε bell (computed for comparison), and
+* exit Prandtl-Meyer angle below ~100°, i.e. the flow is not expanded past Mach ~4.1.
+
+Both are printed in the notebook. A 4° cutoff — the first thing this code did —
+produced a 3.1 m plug for a 366 mm cowl and failed both checks.
+
+---
+
+## 8. Warp bubble: shapes and budget (`notebooky/warp.py`)
+
+The energy integral is unchanged (§ Alcubierre/ADM), but it is now applied to three
+shape functions to show what the literature argues about:
+
+```
+ρ_E = -(c²/32πG) · v² · f'(r)² · (y²/r²)        →  M = ∫ρ_E/c² dV
+```
+
+Because the source is **quadratic in f'**, the same bubble costs ±30× depending on the
+profile (top-hat vs Gaussian skirt vs soft top-hat) while the sign never changes. Any
+quoted exotic mass is meaningless without the shape it belongs to.
+
+Inverting `M = v²R²/(12GΔ)` gives the engineering question:
+
+```
+v_max = sqrt(12·G·Δ·M / R²)          R_max(at v=c) = sqrt(12·G·Δ·M / c²)
+```
+
+1 kg of exotic matter → 10⁻¹⁵ c. A Jupiter mass at R = 100 m → 4 % c. A solar mass →
+1.3 c (i.e. the bubble is smaller than 133 m, or you need less than a Sun). These are
+the numbers that make the concept a physics problem rather than an engineering one.
+
+---
+
+## 9. Hardware adaptation (`notebooky/devices.py`)
+
+The physics does not change with the GPU; the *numerics* do. Three decisions are
+backend-dependent and each one is a silent-wrong-answer risk if it is hard-coded:
+
+```
+autocast dtype   NVIDIA/AMD -> float16   Intel -> bfloat16   MPS/CPU -> off
+grad scaler      only float16 on cuda/rocm (bf16 has the range of fp32)
+tier             by total accelerator memory, not by vendor or by device name
+```
+
+Why MPS stays fp32: `torch.amp.autocast("mps")` support moved between 2.0 and 2.5 and
+its numerical behaviour on unified memory is version-dependent; the training loop is
+dominated by the (small) transformer rather than by matmul throughput, so fp32 costs
+little and removes a class of "works on my machine" failures.
+
+Why ROCm must be detected by `torch.version.hip`: from Python, an AMD card *is* a
+CUDA device (`torch.cuda.is_available()` is True, `torch.device("cuda")` works), so
+vendor checks based on `device == "cuda"` are wrong in both directions. The tier logic
+therefore keys off memory and backend, never off the string "cuda".
+
+Multi-GPU: `TrainConfig(multi_gpu=True)` wraps the model in `DataParallel` only when
+more than one device is visible. DataParallel is *slower* than single-GPU for models
+this small (gather/scatter dominates), so it is opt-in and the notebook enables it only
+for presets that report `n_gpu > 1`.

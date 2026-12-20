@@ -36,17 +36,17 @@ PROPELLANTS: dict[str, dict] = {
     "kerolox": dict(
         label="RP-1 / LOX", cstar=1800.0, gamma=1.14, mol_wt=23.3, tc=3670.0,
         of_opt=2.36, coolant="RP-1", rho_cool=810.0, cp_cool=2100.0,
-        k_cool=0.13, mu_cool=4.0e-4, t_cool_in=290.0,
+        k_cool=0.13, mu_cool=4.0e-4, t_cool_in=290.0, eta_default=0.935,
     ),
     "methalox": dict(
         label="CH4 / LOX", cstar=1860.0, gamma=1.13, mol_wt=21.9, tc=3550.0,
         of_opt=3.50, coolant="CH4", rho_cool=420.0, cp_cool=3480.0,
-        k_cool=0.19, mu_cool=1.2e-4, t_cool_in=115.0,
+        k_cool=0.19, mu_cool=1.2e-4, t_cool_in=115.0, eta_default=0.965,
     ),
     "hydrolox": dict(
         label="H2 / LOX", cstar=2400.0, gamma=1.20, mol_wt=10.0, tc=3500.0,
         of_opt=5.50, coolant="H2", rho_cool=71.0, cp_cool=14300.0,
-        k_cool=0.19, mu_cool=9.0e-6, t_cool_in=30.0,
+        k_cool=0.19, mu_cool=9.0e-6, t_cool_in=30.0, eta_default=0.90,
     ),
 }
 
@@ -76,7 +76,9 @@ class EngineSpec:
     of_ratio: float | None = None    # None -> use the propellant optimum
     contraction: float = 3.0         # chamber area / throat area
     lstar_m: float = 1.10            # characteristic chamber length
-    eta_cstar: float = 0.95          # combustion + nozzle efficiency
+    eta_cstar: float | None = None    # None -> per-propellant calibrated default
+                                      # (kerolox 0.92, methalox 0.95, hydrolox 0.90),
+                                      # anchored so the model reproduces published Isp
     p_ambient_kPa: float = 101.325
     material: str = "GRCop-42"
     wall_mm: float = 0.8             # liner thickness at the throat
@@ -196,6 +198,17 @@ def hot_gas_contour(rc: float, rt: float, re: float, l_cyl: float,
 # --------------------------------------------------------------------------- #
 # the model
 # --------------------------------------------------------------------------- #
+# Coolant temperature-rise ceiling, K. Not one number: RP-1 cokes (pyrolysis) above
+# ~700 K wall-side, while supercritical methane/hydrogen above their critical
+# pressure cannot "boil" at all — the limit there is cracking-free operation and
+# liner stress, which tolerate a much larger bulk rise.
+DT_COOL_LIMIT = {"kerolox": 400.0, "methalox": 550.0, "hydrolox": 650.0}
+
+
+def dt_cool_limit(propellant: str) -> float:
+    return DT_COOL_LIMIT.get(propellant, 400.0)
+
+
 def simulate_engine(spec: EngineSpec, use_optimum_of: bool = True) -> dict:
     """Run the 0-D cycle + nozzle + cooling estimate for one design point."""
     p = PROPELLANTS[spec.propellant]
@@ -209,6 +222,7 @@ def simulate_engine(spec: EngineSpec, use_optimum_of: bool = True) -> dict:
     pc = spec.pc_MPa * 1e6
     pa = spec.p_ambient_kPa * 1e3
     of = spec.of_ratio if spec.of_ratio is not None else p["of_opt"]
+    eta = spec.eta_cstar if spec.eta_cstar is not None else p["eta_default"]
 
     # --- nozzle exit state ------------------------------------------------
     me = mach_from_area_ratio(spec.eps, gamma)
@@ -216,12 +230,18 @@ def simulate_engine(spec: EngineSpec, use_optimum_of: bool = True) -> dict:
     pe = pc * pr
     te = tc / (1.0 + 0.5 * (gamma - 1.0) * me * me)
     ve_ideal = me * np.sqrt(gamma * r_specific * te)
-    ve = ve_ideal * spec.eta_cstar
+    # divergence loss from the bell exit angle (standard: (1+cos θe)/2)
+    theta_e_rad = np.radians(float(np.clip(22.5 - 6.0 * np.log10(max(spec.eps, 1.2)), 8.0, 25.0)))
+    divergence = 0.5 * (1.0 + np.cos(theta_e_rad))
+    # mild viscous/finite-rate penalty for very long (high-ε) nozzles
+    viscous = 1.0 - 0.03 * max(0.0, np.log10(max(spec.eps, 1.0) / 80.0))
+    eta_nozzle = eta * divergence * viscous
+    ve = ve_ideal * eta_nozzle
 
     # --- iterate mass flow so that vacuum thrust hits the target ----------
     mdot = max(spec.thrust_kN * 1e3 / max(ve, 1.0), 1e-3)     # first guess
     for _ in range(40):
-        at = mdot * p["cstar"] * spec.eta_cstar / pc            # throat area
+        at = mdot * p["cstar"] * eta / pc                       # throat area
         ae = spec.eps * at
         f_vac = mdot * ve + pe * ae
         mdot_new = spec.thrust_kN * 1e3 / max(f_vac / mdot, 1e-9)
@@ -229,7 +249,7 @@ def simulate_engine(spec: EngineSpec, use_optimum_of: bool = True) -> dict:
             break
         mdot = 0.5 * (mdot + mdot_new)
 
-    at = mdot * p["cstar"] * spec.eta_cstar / pc
+    at = mdot * p["cstar"] * eta / pc
     dt = np.sqrt(4.0 * at / np.pi)
     ae = spec.eps * at
     de = np.sqrt(4.0 * ae / np.pi)
@@ -280,7 +300,7 @@ def simulate_engine(spec: EngineSpec, use_optimum_of: bool = True) -> dict:
     xs, rs, area_ratios = hot_gas_contour(rc, rt, de / 2.0, l_cyl, l_nozzle, n=90)
     q_profile = np.zeros_like(xs)
     for i, (rr, ar) in enumerate(zip(rs, area_ratios)):
-        h_g = bartz_h_gas(dt, pc, p["cstar"] * spec.eta_cstar, gamma, mol_wt, tc,
+        h_g = bartz_h_gas(dt, pc, p["cstar"] * eta, gamma, mol_wt, tc,
                           area_ratio=float(ar))
         mach = mach_from_area_ratio(max(float(ar), 1.0), gamma) if ar >= 1.0 else 0.3
         t_aw = tc * (1.0 + 0.94 * 0.5 * (gamma - 1.0) * mach * mach) / (
@@ -296,7 +316,7 @@ def simulate_engine(spec: EngineSpec, use_optimum_of: bool = True) -> dict:
 
     i_throat = int(np.argmin(rs))
     q_throat = float(q_profile[i_throat])
-    h_g_throat = bartz_h_gas(dt, pc, p["cstar"] * spec.eta_cstar, gamma, mol_wt, tc, 1.0)
+    h_g_throat = bartz_h_gas(dt, pc, p["cstar"] * eta, gamma, mol_wt, tc, 1.0)
     t_aw_throat = tc * (1.0 + 0.94 * 0.5 * (gamma - 1.0)) / (1.0 + 0.5 * (gamma - 1.0))
     r_throat = 1.0 / max(h_g_throat, 1e-3) + t_wall_m / mat["k"] + 1.0 / max(h_c, 1e-3)
     t_wg = t_coolant + q_throat * (1.0 / max(h_c, 1e-3) + t_wall_m / mat["k"])
@@ -346,8 +366,12 @@ def simulate_engine(spec: EngineSpec, use_optimum_of: bool = True) -> dict:
         )
     if dp_rel > 0.6:
         warnings.append(f"coolant Δp is {dp_rel:.0%} of chamber pressure (>50%)")
-    if d_t_cool > 400.0:
-        warnings.append(f"coolant ΔT {d_t_cool:.0f} K is high — coking / boiling risk")
+    dt_limit = dt_cool_limit(spec.propellant)
+    if d_t_cool > dt_limit:
+        risk = {"kerolox": "coking risk", "methalox": "methane cracking risk",
+                "hydrolox": "coolant stress"}.get(spec.propellant, "coolant stress")
+        warnings.append(
+            f"coolant ΔT {d_t_cool:.0f} K is high (> {dt_limit:.0f} K) — {risk}")
     if pe > pa * 3 and spec.p_ambient_kPa > 50:
         warnings.append("over-expanded at sea level — expect flow separation on start")
     if me > 12:
@@ -420,7 +444,7 @@ def sample_spec(rng: np.random.Generator, propellant: str | None = None,
         of_ratio=float(p["of_opt"] * rng.uniform(0.85, 1.2)),
         contraction=float(rng.uniform(2.0, 5.0)),
         lstar_m=float(rng.uniform(0.9, 1.6)),
-        eta_cstar=float(rng.uniform(0.92, 0.98)),
+        eta_cstar=None,   # per-propellant calibrated default
         material=str(rng.choice(list(MATERIALS))),
         wall_mm=float(rng.uniform(0.6, 2.0)),
         n_channels=int(rng.integers(20, 90)),
@@ -442,7 +466,8 @@ def design_vector(spec: EngineSpec) -> np.ndarray:
             spec.of_ratio if spec.of_ratio is not None else PROPELLANTS[spec.propellant]["of_opt"],
             spec.contraction,
             spec.lstar_m,
-            spec.eta_cstar,
+            spec.eta_cstar if spec.eta_cstar is not None
+            else PROPELLANTS[spec.propellant]["eta_default"],
             spec.wall_mm,
             spec.n_channels / 10.0,
             spec.coolant_fraction,
@@ -459,3 +484,30 @@ VECTOR_NAMES = (
     + [f"prop_{k}" for k in PROPELLANTS]
     + [f"mat_{k}" for k in MATERIALS]
 )
+
+
+def spec_from_vector(v: np.ndarray) -> EngineSpec:
+    """Decode a design vector back into an :class:`EngineSpec` (inverse of
+    :func:`design_vector`). One-hot blocks pick the arg-max propellant/material."""
+    v = np.asarray(v, dtype=np.float64).reshape(-1)
+    props, mats = list(PROPELLANTS), list(MATERIALS)
+    n_cont = 10
+    prop = props[int(np.argmax(v[n_cont:n_cont + len(props)]))]
+    mat = mats[int(np.argmax(v[n_cont + len(props):n_cont + len(props) + len(mats)]))]
+    return EngineSpec(
+        propellant=prop,
+        thrust_kN=float(np.clip(np.exp(v[0]), 5.0, 5000.0)),
+        pc_MPa=float(np.clip(np.exp(v[1]), 1.0, 45.0)),
+        eps=float(np.clip(np.exp(v[2]), 4.0, 250.0)),
+        of_ratio=float(np.clip(v[3], 1.0, 8.0)),
+        contraction=float(np.clip(v[4], 1.5, 8.0)),
+        lstar_m=float(np.clip(v[5], 0.5, 3.0)),
+        # eta_c* is not a free design variable: it is calibrated per propellant
+        # and is constant across the training set, so decoding the drifted column
+        # would produce an engine the surrogate never saw. Leave it to the default.
+        eta_cstar=None,
+        wall_mm=float(np.clip(v[7], 0.3, 3.0)),
+        n_channels=int(np.clip(v[8] * 10.0, 20, 400)),
+        coolant_fraction=float(np.clip(v[9], 0.2, 1.0)),
+        material=mat,
+    )

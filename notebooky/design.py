@@ -172,6 +172,15 @@ class Surrogate:
         return {"val_loss": best[0], "history": self.history}
 
     # ---- inference -------------------------------------------------------
+    def forward_tensor(self, xt):
+        """Differentiable forward pass on a torch tensor (for generative design)."""
+        torch = _require_torch()
+        x_mu = torch.as_tensor(self.x_mu, dtype=torch.float32, device=self.device)
+        x_sd = torch.as_tensor(self.x_sd, dtype=torch.float32, device=self.device)
+        y_mu = torch.as_tensor(self.y_mu, dtype=torch.float32, device=self.device)
+        y_sd = torch.as_tensor(self.y_sd, dtype=torch.float32, device=self.device)
+        return self.net((xt - x_mu) / x_sd) * y_sd + y_mu
+
     def predict(self, x: np.ndarray) -> np.ndarray:
         torch = _require_torch()
         with torch.no_grad():
@@ -220,8 +229,10 @@ def is_feasible(res: dict, target_thrust_kN: float | None = None,
         reasons.append(f"wall {res['t_wall_hot_K']:.0f} K > {limit:.0f} K")
     if res["coolant_dp_frac"] > LIMITS["dp_frac_max"]:
         reasons.append(f"Δp {res['coolant_dp_frac']:.0%} > {LIMITS['dp_frac_max']:.0%}")
-    if res["coolant_dT_K"] > LIMITS["coolant_dT_max"]:
-        reasons.append(f"ΔT {res['coolant_dT_K']:.0f} K too high")
+    from .engine import dt_cool_limit
+    dt_max = dt_cool_limit(res["propellant"])
+    if res["coolant_dT_K"] > dt_max:
+        reasons.append(f"ΔT {res['coolant_dT_K']:.0f} K > {dt_max:.0f} K")
     if target_thrust_kN is not None:
         err = abs(res["thrust_vac_kN"] - target_thrust_kN) / target_thrust_kN
         if err > thrust_tol:
@@ -247,6 +258,54 @@ def score(res: dict, target_thrust_kN: float | None = None,
 # --------------------------------------------------------------------------- #
 # optimiser: surrogate screen -> physics verify -> local refine
 # --------------------------------------------------------------------------- #
+
+def polish_design(spec: EngineSpec, target_thrust_kN: float, n_steps: int = 150,
+                  seed: int = 0) -> tuple[EngineSpec, dict, float, float, int]:
+    """Local coordinate-descent on the *full physics* (never on the surrogate).
+
+    Each step perturbs one design variable with a shrinking step size and keeps
+    the move only if it reduces constraint violation (or, once feasible, raises
+    the score). Returns ``(spec, result, score, violation, n_improved)``.
+    """
+    rng = np.random.default_rng(seed)
+
+    def violation_of(res: dict) -> float:
+        ok, why = is_feasible(res, target_thrust_kN)
+        return 0.0 if ok else float(len(why)) + 0.001 * max(0.0, res["t_wall_hot_K"] - 800.0)
+
+    best_spec = spec
+    best_res = simulate_engine(spec)
+    best_score = score(best_res, target_thrust_kN)
+    best_viol = violation_of(best_res)
+
+    steps = {"pc_MPa": 0.25, "eps": 0.12, "wall_mm": 0.1, "thrust_kN": 0.05,
+             "coolant_velocity_target": 8.0, "lstar_m": 0.1, "contraction": 0.3,
+             "n_channels": 7.0, "coolant_fraction": 0.04}
+    n_improved = 0
+    for step_i in range(n_steps):
+        shrink = 1.0 - 0.85 * step_i / max(1, n_steps)
+        field_name = str(rng.choice(list(steps)))
+        delta = float(rng.normal(0, steps[field_name] * shrink))
+        cand = EngineSpec.from_dict({**best_spec.to_dict(),
+                                     field_name: getattr(best_spec, field_name) + delta})
+        cand.thrust_kN = float(np.clip(cand.thrust_kN, 0.85 * target_thrust_kN,
+                                      1.15 * target_thrust_kN))
+        cand.pc_MPa = float(np.clip(cand.pc_MPa, 3.0, 35.0))
+        cand.eps = float(np.clip(cand.eps, 6.0, 150.0))
+        cand.wall_mm = float(np.clip(cand.wall_mm, 0.4, 2.5))
+        cand.n_channels = int(np.clip(round(cand.n_channels), 20, 400))
+        cand.coolant_fraction = float(np.clip(cand.coolant_fraction, 0.3, 1.0))
+        res = simulate_engine(cand)
+        ok, why = is_feasible(res, target_thrust_kN)
+        sc = score(res, target_thrust_kN)
+        viol = violation_of(res)
+        better = ((viol, -sc) < (best_viol, -best_score)) if best_viol != 0 else (ok and sc > best_score)
+        if better:
+            best_spec, best_res, best_score, best_viol = cand, res, sc, viol
+            n_improved += 1
+    return best_spec, best_res, best_score, best_viol, n_improved
+
+
 def optimize_design(target_thrust_kN: float = 250.0, propellant: str | None = "methalox",
                     surrogate: Surrogate | None = None, n_candidates: int = 40_000,
                     n_verify: int = 60, refine_steps: int = 150, seed: int = 0,
@@ -327,25 +386,10 @@ def optimize_design(target_thrust_kN: float = 250.0, propellant: str | None = "m
     best_viol = violation_of(best_res)
 
     steps = {"pc_MPa": 0.25, "eps": 0.12, "wall_mm": 0.1, "thrust_kN": 0.05,
-             "coolant_velocity_target": 8.0, "lstar_m": 0.1, "contraction": 0.3}
-    n_improved = 0
-    for step_i in range(refine_steps):
-        shrink = 1.0 - 0.85 * step_i / max(1, refine_steps)
-        field_name = str(rng.choice(list(steps)))
-        delta = float(rng.normal(0, steps[field_name] * shrink))
-        cand = EngineSpec.from_dict({**best_spec.to_dict(), field_name: getattr(best_spec, field_name) + delta})
-        cand.thrust_kN = float(np.clip(cand.thrust_kN, 0.85 * target_thrust_kN, 1.15 * target_thrust_kN))
-        cand.pc_MPa = float(np.clip(cand.pc_MPa, 3.0, 35.0))
-        cand.eps = float(np.clip(cand.eps, 6.0, 150.0))
-        cand.wall_mm = float(np.clip(cand.wall_mm, 0.4, 2.5))
-        res = simulate_engine(cand)
-        ok, why = is_feasible(res, target_thrust_kN)
-        sc = score(res, target_thrust_kN)
-        viol = violation_of(res)
-        better = (viol, -sc) < (best_viol, -best_score) if not best_viol == 0 else (ok and sc > best_score)
-        if better:
-            best_spec, best_res, best_score, best_viol = cand, res, sc, viol
-            n_improved += 1
+             "coolant_velocity_target": 8.0, "lstar_m": 0.1, "contraction": 0.3,
+             "n_channels": 7.0, "coolant_fraction": 0.04}
+    best_spec, best_res, best_score, best_viol, n_improved = polish_design(
+        best_spec, target_thrust_kN, n_steps=refine_steps, seed=seed + 1)
 
     out = {
         "target_thrust_kN": target_thrust_kN,
@@ -440,3 +484,272 @@ def alternatives_table(opt: dict) -> list[dict]:
             "mass_kg": round(r["mass_kg"]),
         })
     return rows
+
+
+# --------------------------------------------------------------------------- #
+# deep ensemble + feasibility classifier: risk-aware design
+# --------------------------------------------------------------------------- #
+class EnsembleSurrogate:
+    """A small deep ensemble: k surrogates, mean prediction + epistemic spread.
+
+    Why this matters for design: a single regressor will happily point the
+    optimiser at a design the surrogate is *confidently wrong* about, because the
+    optimiser exploits model error. Averaging k members and penalising the spread
+    makes the search prefer designs the model agrees on — then the physics
+    verifier has the final word anyway.
+    """
+
+    def __init__(self, members: list[Surrogate]):
+        self.members = members
+
+    @classmethod
+    def fit(cls, x: np.ndarray, y: np.ndarray, n_members: int = 3,
+            hidden=(512, 512, 256), epochs: int = 40, device: str = "cpu",
+            verbose: bool = True) -> "EnsembleSurrogate":
+        members = []
+        for i in range(n_members):
+            if verbose:
+                print(f"  ensemble member {i + 1}/{n_members}")
+            np.random.seed(1000 + i)
+            m = Surrogate(x.shape[1], y.shape[1], hidden=hidden, device=device)
+            m.fit(x, y, epochs=epochs, verbose=False)
+            members.append(m)
+        ens = cls(members)
+        if verbose:
+            accs = [m.accuracy(x, y) for m in members]
+            print(f"[design] ensemble of {n_members} × {members[0].n_params():,} params — "
+                  f"mean |err|: " + ", ".join(f"{k} {np.mean([float(a[k]) for a in accs]):.2f}"
+                                              for k in TARGETS))
+        return ens
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        return np.mean([m.predict(x) for m in self.members], axis=0)
+
+    def predict_std(self, x: np.ndarray) -> np.ndarray:
+        return np.std([m.predict(x) for m in self.members], axis=0)
+
+    def forward_tensor(self, xt):
+        """Mean member prediction, differentiable w.r.t. ``xt``."""
+        return sum(m.forward_tensor(xt) for m in self.members) / len(self.members)
+
+    def forward_std_tensor(self, xt):
+        import torch
+
+        stack = torch.stack([m.forward_tensor(xt) for m in self.members])
+        return stack.std(dim=0)
+
+    def score(self, x: np.ndarray) -> np.ndarray:
+        """Feasibility-first ranking used by the optimiser (higher is better)."""
+        pred, std = self.predict(x), self.predict_std(x)
+        col = {t: i for i, t in enumerate(TARGETS)}
+        isp, mass = pred[:, col["isp_vac_s"]], pred[:, col["mass_kg"]]
+        wall, dp, dT = pred[:, col["t_wall_hot_K"]], pred[:, col["coolant_dp_frac"]], pred[:, col["coolant_dT_K"]]
+        # penalise the *upper confidence bound* of each constraint, not the mean
+        wall_ucb = wall + 1.0 * std[:, col["t_wall_hot_K"]]
+        dp_ucb = dp + 1.0 * std[:, col["coolant_dp_frac"]]
+        dT_ucb = dT + 1.0 * std[:, col["coolant_dT_K"]]
+        violation = (np.maximum(0.0, wall_ucb - 765.0) / 100.0
+                     + np.maximum(0.0, dp_ucb - 0.45) * 10.0
+                     + np.maximum(0.0, dT_ucb - 350.0) / 100.0)
+        return -1000.0 * (violation > 0) - 50.0 * violation + isp - 0.02 * mass
+
+    def n_params(self) -> int:
+        return int(sum(m.n_params() for m in self.members))
+
+    def accuracy(self, x, y) -> dict:
+        err = np.abs(self.predict(x) - y)
+        return {t: float(np.mean(err[:, i])) for i, t in enumerate(TARGETS)}
+
+
+def feasibility_labels(results: list[dict]) -> np.ndarray:
+    return np.asarray([1.0 if r["feasible"] else 0.0 for r in results], dtype=np.float32)
+
+
+def train_feasibility_classifier(x: np.ndarray, y_feasible: np.ndarray,
+                                 hidden: int = 128, epochs: int = 300,
+                                 device: str = "cpu") -> dict:
+    """Logistic-style head that predicts P(design is feasible).
+
+    It is not used to *decide* feasibility (the simulator does that) — it is used
+    to skip hopeless regions of the design space before paying for a simulation.
+    """
+    torch = _require_torch()
+    import torch.nn as nn
+
+    x_mu, x_sd = x.mean(0), x.std(0) + 1e-6
+    xt = torch.tensor((x - x_mu) / x_sd, dtype=torch.float32, device=device)
+    yt = torch.tensor(y_feasible, dtype=torch.float32, device=device)
+    net = nn.Sequential(nn.Linear(x.shape[1], hidden), nn.SiLU(), nn.Linear(hidden, 1)).to(device)
+    opt = torch.optim.AdamW(net.parameters(), lr=3e-3, weight_decay=1e-3)
+    pos_weight = torch.tensor([(1 - y_feasible.mean()) / max(y_feasible.mean(), 1e-3)],
+                              device=device)
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    for _ in range(epochs):
+        opt.zero_grad()
+        loss_fn(net(xt).squeeze(-1), yt).backward()
+        opt.step()
+    with torch.no_grad():
+        prob = torch.sigmoid(net(xt).squeeze(-1))
+        acc = float(((prob > 0.5).float() == yt).float().mean())
+    return {
+        "net": net, "x_mu": x_mu, "x_sd": x_sd, "train_accuracy": acc,
+        "base_rate": float(y_feasible.mean()),
+        "predict_proba": lambda arr: torch.sigmoid(
+            net(torch.tensor((np.atleast_2d(arr) - x_mu) / x_sd,
+                             dtype=torch.float32, device=device)).squeeze(-1)
+        ).detach().cpu().numpy(),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# generative design: optimise *inside* the surrogate instead of sampling
+# --------------------------------------------------------------------------- #
+def generative_design(target_thrust_kN: float = 250.0, propellant: str = "methalox",
+                      model: Surrogate | EnsembleSurrogate | None = None,
+                      steps: int = 200, lr: float = 0.02, seed: int = 0,
+                      material: str = "GRCop-42", n_restarts: int = 3,
+                      batch: int = 64, seeds: list | None = None,
+                      verbose: bool = True) -> dict:
+    """Generative design: gradient ascent *inside* the trained surrogate.
+
+    Random sampling plus rejection wastes most of its simulations (typically only
+    a few percent of designs are feasible). Here an Adam optimiser walks a batch
+    of latent design vectors uphill on predicted specific impulse while pushing
+    constraint violations through a softplus penalty — the gradient flows through
+    the network, not around it. Survivors are decoded into engine specs and
+    **re-simulated**: the surrogate proposes, physics disposes.
+
+    ``seeds`` (optional) warm-starts the latents from *already verified* designs
+    instead of noise. Pure random restarts tend to drift into the corners of the
+    training box, where the surrogate is least trustworthy; starting from known
+    feasible engines keeps the walk in territory the model actually learned.
+    """
+    torch = _require_torch()
+    from .engine import PROPELLANTS, spec_from_vector
+
+    if model is None:
+        raise ValueError("pass a trained surrogate (Surrogate or EnsembleSurrogate)")
+
+    rng = np.random.default_rng(seed)
+    prop_index = list(PROPELLANTS).index(propellant)
+    mat_index = list(MATERIALS).index(material)
+    n_props, n_mats = len(PROPELLANTS), len(MATERIALS)
+    from .engine import dt_cool_limit
+    col = {t: i for i, t in enumerate(TARGETS)}
+    DT_GEN = 0.85 * dt_cool_limit(propellant)
+    d_in = model.members[0].x_mu.shape[0] if isinstance(model, EnsembleSurrogate) \
+        else model.x_mu.shape[0]
+
+    seed_vecs = None
+    if seeds:
+        from .engine import design_vector as _dv
+        seed_vecs = np.stack([_dv(sp) for sp in seeds]).astype(np.float32)
+
+    results: list[dict] = []
+    for restart in range(n_restarts):
+        base = np.zeros((batch, d_in), dtype=np.float32)
+        base[:, 0] = np.log(target_thrust_kN) + rng.normal(0, 0.01, batch)
+        base[:, 1] = np.log(rng.uniform(5, 25, batch))
+        base[:, 2] = np.log(np.exp(rng.uniform(np.log(10), np.log(70), batch)))
+        base[:, 3] = PROPELLANTS[propellant]["of_opt"] * rng.uniform(0.9, 1.1, batch)
+        base[:, 4] = rng.uniform(2.2, 4.5, batch)
+        base[:, 5] = rng.uniform(1.0, 1.4, batch)
+        base[:, 6] = rng.uniform(0.93, 0.97, batch)
+        base[:, 7] = rng.uniform(0.6, 1.0, batch)
+        base[:, 8] = rng.uniform(8, 20, batch)
+        base[:, 9] = rng.uniform(0.8, 1.0, batch)
+        base[:, 10 + prop_index] = 1.0
+        base[:, 10 + n_props + mat_index] = 1.0
+        if seed_vecs is not None:                 # warm start from verified designs
+            pick = seed_vecs[rng.integers(0, len(seed_vecs), batch)].copy()
+            pick[:, 1] += rng.normal(0, 0.12, batch)          # jitter log(pc)
+            pick[:, 2] += rng.normal(0, 0.15, batch)          # jitter log(eps)
+            pick[:, 7] += rng.normal(0, 0.08, batch)          # jitter wall [mm]
+            pick[:, 8] += rng.normal(0, 0.6, batch)           # jitter channels/10
+            pick[:, 10:10 + n_props] = 0.0
+            pick[:, 10 + prop_index] = 1.0
+            pick[:, 10 + n_props:] = 0.0
+            pick[:, 10 + n_props + mat_index] = 1.0
+            pick[:, 6] = PROPELLANTS[propellant]["eta_default"]
+            base = pick.astype(np.float32)
+        dev = model.device if hasattr(model, "device") else "cpu"
+        latent = torch.tensor(base, dtype=torch.float32, device=dev, requires_grad=True)
+        fixed_eta = torch.tensor(base[:, 6:7], dtype=torch.float32, device=dev)
+        opt = torch.optim.Adam([latent], lr=lr)
+
+        for _ in range(steps):
+            opt.zero_grad(set_to_none=True)
+            pred = model.forward_tensor(latent)
+            std = (model.forward_std_tensor(latent) if isinstance(model, EnsembleSurrogate)
+                   else torch.zeros_like(pred))
+            isp = pred[:, col["isp_vac_s"]]
+            mass = pred[:, col["mass_kg"]]
+            wall = pred[:, col["t_wall_hot_K"]] + std[:, col["t_wall_hot_K"]]
+            dp = pred[:, col["coolant_dp_frac"]] + std[:, col["coolant_dp_frac"]]
+            dT = pred[:, col["coolant_dT_K"]] + std[:, col["coolant_dT_K"]]
+            penalty = (
+                4.0 * torch.nn.functional.softplus((wall - 760.0) / 15.0)
+                + 80.0 * torch.nn.functional.softplus((dp - 0.42) * 10.0)
+                + 4.0 * torch.nn.functional.softplus((dT - DT_GEN) / 15.0)
+                + 0.02 * mass
+            )
+            loss = -(isp - penalty).mean()
+            loss.backward()
+            with torch.no_grad():                      # keep the latent physical
+                latent[:, 0] = np.log(target_thrust_kN)
+                # stay inside the surrogate's training box — otherwise the
+                # generator happily exploits extrapolation (learned the hard way)
+                latent[:, 1].clamp_(np.log(4.0), np.log(30.0))
+                latent[:, 2].clamp_(np.log(10.0), np.log(90.0))
+                latent[:, 6:7] = fixed_eta            # eta_c* is derived, pin it
+                latent[:, 7].clamp_(0.6, 2.0)
+                latent[:, 8].clamp_(2.0, 9.0)         # 20-90 channels, as trained
+                # the one-hot blocks are a *constraint*, not a knob: pin them to
+                # the requested propellant and material
+                latent[:, 10:10 + n_props] = 0.0
+                latent[:, 10 + prop_index] = 1.0
+                latent[:, 10 + n_props:] = 0.0
+                latent[:, 10 + n_props + mat_index] = 1.0
+            opt.step()
+
+        cand = latent.detach().cpu().numpy()
+        for row in cand[:10]:
+            spec = spec_from_vector(row)
+            spec.thrust_kN = float(target_thrust_kN)
+            spec.material = material
+            res = simulate_engine(spec)
+            ok, why = is_feasible(res, target_thrust_kN)
+            results.append({"spec": spec, "result": res, "feasible": ok,
+                            "reasons": why, "score": score(res, target_thrust_kN)})
+
+    # 4. physics polish: the surrogate proposes, the simulator finishes the job
+    results.sort(key=lambda r: (not r["feasible"], -r["score"]))
+    n_polished, improved = 0, 0
+    for item in results[: (6 if len(results) >= 6 else len(results))]:
+        sp2, res2, sc2, _viol2, n_imp = polish_design(
+            item["spec"], target_thrust_kN, n_steps=80, seed=seed + n_polished)
+        n_polished += 1
+        ok2, why2 = is_feasible(res2, target_thrust_kN)
+        item.update({"spec": sp2, "result": res2, "feasible": ok2,
+                     "reasons": why2, "score": sc2})
+        improved += int(n_imp > 0)
+    results.sort(key=lambda r: (not r["feasible"], -r["score"]))
+    best = results[0]
+    out = {
+        "method": "generative (gradient ascent inside the surrogate)",
+        "target_thrust_kN": target_thrust_kN,
+        "best_spec": best["spec"], "best_result": best["result"],
+        "feasible": best["feasible"],
+        "shortlist": [r for r in results if r["feasible"]][:6],
+        "n_generated": len(results),
+        "n_feasible": int(sum(r["feasible"] for r in results)),
+        "steps": steps, "restarts": n_restarts,
+        "n_candidates": len(results) * 8, "n_verified": len(results),
+        "n_improved_in_refine": int(improved),
+        "seconds": 0.0, "surrogate_used": True,
+    }
+    if verbose:
+        print(f"[design] generative: {len(results)} latents over {n_restarts} restarts "
+              f"→ {out['n_feasible']} feasible after physics verification")
+        _print_summary(best["result"])
+    return out

@@ -67,32 +67,113 @@ class TrainConfig:
     grad_accum: int = 1
     num_workers: int = 0
     seed: int = 1337
-    device: str = "cpu"
+    device: str = "cpu"           # "cuda" (NVIDIA/ROCm) | "mps" | "xpu" | "cpu"
+    amp_dtype: str | None = None  # None -> fp16 on CUDA/ROCm, bf16 on XPU
+    multi_gpu: bool = False       # DataParallel across every visible accelerator
     log_every: int = 0
     label_smoothing: float = 0.0
     extra: dict = field(default_factory=dict)
 
 
+def _device_type(device: str) -> str:
+    """``"cuda"`` covers NVIDIA *and* ROCm; everything else is its own type."""
+    d = str(device)
+    if d.startswith("cuda") or d.startswith("rocm"):
+        return "cuda"
+    if d.startswith("mps"):
+        return "mps"
+    if d.startswith("xpu"):
+        return "xpu"
+    return "cpu"
+
+
+def _torch_dtype(name: str | None):
+    """``"float16"``/``"bfloat16"`` -> the torch dtype (None -> no autocast)."""
+    import torch
+
+    return {"float16": torch.float16, "bfloat16": torch.bfloat16,
+            "float32": torch.float32}.get(str(name), None)
+
+
 @contextmanager
-def _autocast(enabled: bool, device: str):
-    if not enabled or device != "cuda":
+def _autocast(enabled: bool, device: str, dtype: str | None = None):
+    """Backend-agnostic autocast.
+
+    NVIDIA and AMD both report ``device_type="cuda"``; Apple is ``"mps"`` and Intel
+    is ``"xpu"``. Older torch builds only support ``torch.cuda.amp``, so the modern
+    API is tried first and the legacy one is the fallback.
+    """
+    if not enabled:
         yield
         return
+    dt = _torch_dtype(dtype) or torch.float16
+    device_type = _device_type(device)
     try:
-        with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+        with torch.amp.autocast(device_type=device_type, dtype=dt):
             yield
-    except (AttributeError, TypeError):  # torch < 2.4
-        with torch.cuda.amp.autocast():  # type: ignore[attr-defined]
+    except (AttributeError, TypeError, RuntimeError):  # torch < 2.4 / unsupported
+        if device_type == "cuda":
+            with torch.cuda.amp.autocast(dtype=dt):  # type: ignore[attr-defined]
+                yield
+        else:
             yield
 
 
-def _scaler(enabled: bool):
-    if not enabled:
+def _scaler(enabled: bool, device: str = "cuda"):
+    """fp16 on CUDA/ROCm needs loss scaling; bf16 and other backends do not."""
+    if not enabled or _device_type(device) != "cuda":
         return None
     try:
         return torch.amp.GradScaler("cuda", enabled=True)
     except (AttributeError, TypeError):
         return torch.cuda.amp.GradScaler(enabled=True)  # type: ignore[attr-defined]
+
+
+def amp_config_for(device: str, cfg) -> tuple[bool, str | None]:
+    """Decide mixed precision for *this* backend.
+
+    * CUDA / ROCm  -> fp16 + GradScaler (fastest on T4/V100/A10/MI210)
+    * XPU          -> bfloat16, no scaler
+    * MPS          -> disabled: autocast on MPS is version-dependent and the win is
+                      small next to unified-memory bandwidth
+    * CPU          -> disabled (bf16 autocast on CPU is slower for these tiny models)
+    """
+    if not getattr(cfg, "amp", False):
+        return False, None
+    dt = _device_type(device)
+    if dt == "cpu" or dt == "mps":
+        return False, None
+    dtype = getattr(cfg, "amp_dtype", None)
+    if dtype is None:
+        dtype = "bfloat16" if dt == "xpu" else "float16"
+    if dtype == "float32":
+        return False, None
+    return True, dtype
+
+
+def _maybe_data_parallel(model, device: str, cfg):
+    """Wrap in ``DataParallel`` when asked *and* more than one accelerator exists.
+
+    Single-GPU is normally faster than DP (no gather/scatter), so this is opt-in via
+    ``TrainConfig.multi_gpu``; the notebook turns it on for free when the preset
+    reports more than one device.
+    """
+    if not getattr(cfg, "multi_gpu", False):
+        return model
+    try:
+        import torch
+
+        if _device_type(device) == "cuda" and torch.cuda.device_count() > 1:
+            ids = list(range(torch.cuda.device_count()))
+            return torch.nn.DataParallel(model, device_ids=ids)
+    except Exception:  # pragma: no cover - DP is a bonus, never a requirement
+        pass
+    return model
+
+
+def unwrap(model):
+    """```model.module``` when the model is wrapped, else the model."""
+    return getattr(model, "module", model)
 
 
 # --------------------------------------------------------------------------- #
@@ -111,7 +192,7 @@ def make_loaders(data, window: int | None = None, batch_size: int = 64,
         n = max(1, int(0.1 * len(xtr)))
         xva, yva = xtr[-n:], ytr[-n:]
 
-    pin = device == "cuda"
+    pin = _device_type(device) == "cuda"
     train_loader = DataLoader(
         TensorDataset(xtr, ytr), batch_size=batch_size, shuffle=True,
         drop_last=len(xtr) > batch_size, num_workers=num_workers, pin_memory=pin,
@@ -144,6 +225,7 @@ def train_rul(model, data, cfg: TrainConfig, verbose: bool = True) -> dict:
     torch.manual_seed(cfg.seed)
     device = cfg.device
     model = model.to(device)
+    model = _maybe_data_parallel(model, device, cfg)
 
     train_loader, val_loader = make_loaders(
         data, batch_size=cfg.batch_size, num_workers=cfg.num_workers, device=device
@@ -160,7 +242,8 @@ def train_rul(model, data, cfg: TrainConfig, verbose: bool = True) -> dict:
         return 0.5 * (1.0 + np.cos(np.pi * prog))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-    scaler = _scaler(cfg.amp and device == "cuda")
+    amp_on, amp_dtype = amp_config_for(device, cfg)
+    scaler = _scaler(amp_on, device)
 
     best = {"val_rmse": float("inf"), "epoch": -1, "state": None}
     history: list[dict] = []
@@ -175,7 +258,7 @@ def train_rul(model, data, cfg: TrainConfig, verbose: bool = True) -> dict:
         for i, (xb, yb) in enumerate(train_loader):
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
-            with _autocast(scaler is not None, device):
+            with _autocast(amp_on, device, amp_dtype):
                 out = model(xb)
                 loss = F.smooth_l1_loss(out, yb, beta=10.0) / cfg.grad_accum
             if scaler is not None:
@@ -207,7 +290,8 @@ def train_rul(model, data, cfg: TrainConfig, verbose: bool = True) -> dict:
         if vrmse < best["val_rmse"] - 1e-4:
             best = {
                 "val_rmse": vrmse, "epoch": epoch,
-                "state": copy.deepcopy({k: v.detach().cpu() for k, v in model.state_dict().items()}),
+                "state": copy.deepcopy({k: v.detach().cpu()
+                                        for k, v in unwrap(model).state_dict().items()}),
             }
             bad_epochs = 0
         else:
@@ -222,7 +306,7 @@ def train_rul(model, data, cfg: TrainConfig, verbose: bool = True) -> dict:
             break
 
     if best["state"] is not None:
-        model.load_state_dict(best["state"])
+        unwrap(model).load_state_dict(best["state"])
 
     # ---- test-set evaluation (one tail window per unit) ------------------
     xt = torch.tensor(data.x_test, dtype=torch.float32)
@@ -239,9 +323,12 @@ def train_rul(model, data, cfg: TrainConfig, verbose: bool = True) -> dict:
         "predictions": pred,
         "targets": np.asarray(data.y_test, float),
         "units": data.test_units,
-        "params": n_params(model),
+        "params": n_params(unwrap(model)),
         "seconds": time.time() - t0,
         "device": device,
+        "amp": amp_on,
+        "amp_dtype": amp_dtype if amp_on else "float32",
+        "backend": _device_type(device),
         "subset": data.subset,
         "source": data.source,
     }
@@ -296,9 +383,139 @@ def train_with_oom_backoff(build_fn, data, cfg: TrainConfig, verbose: bool = Tru
         except RuntimeError as exc:  # torch.cuda.OutOfMemoryError subclasses this
             if "out of memory" not in str(exc).lower() or attempt == attempts - 1:
                 raise
-            torch.cuda.empty_cache()
+            from . import devices as _devices
+
+            _devices.empty_cache(_devices.detect())
             bs = max(8, bs // 2)
             cfg = TrainConfig(**{**cfg.__dict__, "batch_size": bs})
             if verbose:
                 print(f"  ! CUDA OOM → retrying with batch_size={bs}")
     raise RuntimeError("unreachable")  # pragma: no cover
+
+
+# --------------------------------------------------------------------------- #
+# uncertainty: MC-dropout + split-conformal intervals
+# --------------------------------------------------------------------------- #
+def enable_mc_dropout(model, verbose: bool = False) -> int:
+    """Put the model in eval mode, then re-enable every Dropout layer.
+
+    This is MC-dropout (Gal & Ghahramani): keeping dropout on at inference and
+    sampling N times gives a cheap predictive distribution. Only useful if the
+    model actually has dropout — ours does (encoder + head).
+    """
+    import torch.nn as nn
+
+    model.eval()
+    n = 0
+    for module in model.modules():
+        if isinstance(module, nn.Dropout):
+            module.train()
+            n += 1
+    if verbose:
+        print(f"MC-dropout: {n} dropout layers active")
+    return n
+
+
+@torch.no_grad() if _HAS_TORCH else (lambda f: f)
+def mc_predict(model, x, n_samples: int = 30, batch_size: int = 512,
+               device: str = "cpu") -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(mean, std)`` over ``n_samples`` stochastic forward passes."""
+    import torch
+
+    enable_mc_dropout(model)
+    xt = torch.as_tensor(x, dtype=torch.float32)
+    draws = []
+    for _ in range(n_samples):
+        preds = []
+        for i in range(0, len(xt), batch_size):
+            out = model(xt[i:i + batch_size].to(device))
+            preds.append(out.detach().float().cpu().numpy().reshape(-1))
+        draws.append(np.concatenate(preds))
+    draws = np.stack(draws)                      # (n_samples, N)
+    model.eval()
+    return draws.mean(0), draws.std(0)
+
+
+def conformal_quantile(mean: np.ndarray, std: np.ndarray, y: np.ndarray,
+                       alpha: float = 0.10) -> float:
+    """Split-conformal scale for ``mean ± q·std`` intervals at level ``1-alpha``."""
+    z = np.abs(np.asarray(y, float) - np.asarray(mean, float)) / (np.asarray(std, float) + 1e-6)
+    n = len(z)
+    k = min(n, int(np.ceil((n + 1) * (1 - alpha))))
+    return float(np.sort(z)[k - 1])
+
+
+def interval_report(mean: np.ndarray, std: np.ndarray, y: np.ndarray,
+                    q: float, alpha: float = 0.10) -> dict:
+    """Coverage and width of the calibrated intervals (target coverage 1-alpha)."""
+    mean, std, y = (np.asarray(a, float) for a in (mean, std, y))
+    lo, hi = mean - q * std, mean + q * std
+    inside = (y >= lo) & (y <= hi)
+    return {
+        "alpha": alpha,
+        "target_coverage": 1 - alpha,
+        "coverage": float(inside.mean()),
+        "mean_width": float((hi - lo).mean()),
+        "q": float(q),
+        "n": int(len(y)),
+    }
+
+
+def uncertainty_report(model, data, result: dict, n_samples: int = 30,
+                       device: str = "cpu", alpha: float = 0.10) -> dict:
+    """Calibrate on the validation split, then report coverage on the test set."""
+    val = data.meta.get("val_arrays", {})
+    if not val.get("x") is not None:  # pragma: no cover
+        raise ValueError("data has no validation split")
+    v_mean, v_std = mc_predict(model, val["x"], n_samples=n_samples, device=device)
+    q = conformal_quantile(v_mean, v_std, val["y"], alpha=alpha)
+    t_mean, t_std = mc_predict(model, data.x_test, n_samples=n_samples, device=device)
+    rep = interval_report(t_mean, t_std, data.y_test, q, alpha=alpha)
+    rep.update({
+        "pred_mean": t_mean, "pred_std": t_std,
+        "coverage_rmse_tradeoff": rmse(t_mean, data.y_test),
+        "point_rmse": result["test"]["rmse"],
+    })
+    return rep
+
+
+# --------------------------------------------------------------------------- #
+# transfer learning across C-MAPSS subsets
+# --------------------------------------------------------------------------- #
+def train_transfer(build_fn, source_data, target_data, cfg: TrainConfig,
+                   finetune_cfg: TrainConfig | None = None, verbose: bool = True) -> dict:
+    """Pretrain on one subset, fine-tune on another (domain adaptation).
+
+    C-MAPSS FD002/FD004 have six operating conditions; FD001/FD003 have one. The
+    standard exercise is: learn the degradation dynamics on the *hard* multi-
+    condition sets, then adapt to the single-condition one with few epochs.
+    Feature space must match (both loaders use the same 15 sensors).
+    """
+    if source_data.n_features != target_data.n_features:
+        raise ValueError("source and target must share the feature space")
+
+    model, info = build_fn()
+    if verbose:
+        print(f"  stage 1: pretrain on {source_data.subset} [{source_data.source}]")
+    src = train_rul(model, source_data, cfg, verbose=verbose)
+
+    ft = finetune_cfg or TrainConfig(
+        epochs=max(3, cfg.epochs // 3), batch_size=cfg.batch_size,
+        lr=cfg.lr * 0.3, amp=cfg.amp, grad_accum=cfg.grad_accum,
+        num_workers=cfg.num_workers, device=cfg.device, patience=4, seed=cfg.seed + 1,
+    )
+    if verbose:
+        print(f"  stage 2: fine-tune on {target_data.subset} (lr {ft.lr:.1e})")
+    tgt = train_rul(model, target_data, ft, verbose=verbose)
+
+    # baseline: same architecture trained on the target only
+    baseline_model, _ = build_fn()
+    if verbose:
+        print(f"  baseline: {target_data.subset} from scratch")
+    base = train_rul(baseline_model, target_data, ft, verbose=verbose)
+
+    return {
+        "model": model, "info": info, "source": src, "target": tgt, "baseline": base,
+        "improvement_rmse": base["test"]["rmse"] - tgt["test"]["rmse"],
+        "improvement_score": base["test"]["score"] - tgt["test"]["score"],
+    }
