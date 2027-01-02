@@ -1,0 +1,49 @@
+way,experiment,message,repeat,prepared,00,01,10,11
+plain,two coins,0,1,,243,251,259,247
+plain,pair,0,1,,503,17,13,467
+plain,pair,1,1,,290,240,227,243
+plain,two coins,1,1,,497,0,503,0
+plain,two coins,1,2,,513,1,486,0
+plain,pair,0,2,,512,13,9,466
+plain,two coins,0,2,,235,253,251,261
+plain,pair,1,2,,264,246,255,235
+plain,pair,1,3,,242,253,277,228
+plain,two coins,0,3,,268,219,257,256
+plain,two coins,1,3,,534,0,465,1
+plain,pair,0,3,,516,13,10,461
+plain,two coins,1,4,,495,0,504,1
+plain,pair,0,4,,494,12,12,482
+plain,two coins,0,4,,254,241,253,252
+plain,pair,1,4,,260,253,258,229
+plain,two coins,0,5,,230,234,260,276
+plain,pair,0,5,,507,17,8,468
+plain,two coins,1,5,,509,0,491,0
+plain,pair,1,5,,256,254,259,231
+plain,reading test,,,00,999,0,1,0
+plain,reading test,,,10,4,0,996,0
+plain,reading test,,,01,12,987,0,1
+plain,reading test,,,11,0,3,15,982
+protected,two coins,0,1,,254,259,250,261
+protected,pair,0,1,,483,20,15,506
+protected,pair,1,1,,237,282,246,259
+protected,two coins,1,1,,513,5,504,2
+protected,two coins,1,2,,529,4,486,5
+protected,pair,0,2,,503,16,18,487
+protected,two coins,0,2,,250,266,259,249
+protected,pair,1,2,,248,267,248,261
+protected,pair,1,3,,259,267,246,252
+protected,two coins,0,3,,253,279,225,267
+protected,two coins,1,3,,489,3,525,7
+protected,pair,0,3,,488,5,20,511
+protected,two coins,1,4,,505,4,513,2
+protected,pair,0,4,,494,14,13,503
+protected,two coins,0,4,,234,260,253,277
+protected,pair,1,4,,273,248,243,260
+protected,two coins,0,5,,262,257,256,249
+protected,pair,0,5,,496,12,10,506
+protected,two coins,1,5,,505,3,512,4
+protected,pair,1,5,,256,258,261,249
+protected,reading test,,,00,1019,2,3,0
+protected,reading test,,,10,2,0,1018,4
+protected,reading test,,,01,6,1010,0,8
+protected,reading test,,,11,0,4,7,1013

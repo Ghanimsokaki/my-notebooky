@@ -1,0 +1,217 @@
+lv_name,lv_variant,launch_mass_t,fuel,first_flight
+N-1 11A52,,2788.0,liquid,1969
+Saturn V,,2913.0,hydrogen,1967
+Saturn V,2,2822.0,hydrogen,1967
+Starship V1.0,,5020.0,liquid,2023
+Starship V2,R2,5200.0,liquid,2025
+Starship V3,,5500.0,liquid,2026
+Starship V4,,7000.0,liquid,2027
+Space Shuttle,,2040.0,hydrogen,1981
+Energiya,,2524.0,hydrogen,1987
+UR-500,,595.0,liquid,1965
+UR-500K,,694.0,liquid,1968
+UR-500K/Blok D,,691.5,liquid,1967
+Proton-K,,694.0,liquid,1974
+Proton-M,,712.8,liquid,2001
+Proton-K/Briz-M,,700.0,liquid,1999
+Saturn C-1,,420.0,hydrogen,1961
+Saturn I,Blk2,508.0,hydrogen,1964
+Vulcan Centaur VC0S,,592.7,hydrogen,2024
+Vulcan Centaur VC2S,,698.7,hydrogen,2024
+Vulcan Centaur VC4S,,804.8,hydrogen,2025
+Vulcan Centaur VC6S,,910.8,hydrogen,2026
+Ariane 5G,,746.0,hydrogen,1996
+Ariane 5ES/ATV,,746.0,hydrogen,2008
+Ariane 5ECA,,780.0,hydrogen,2002
+H3-30S,,270.0,hydrogen,2025
+H-IIB,,551.0,hydrogen,2009
+Chang Zheng 5,,643.0,hydrogen,2016
+Delta 4H,A,733.4,hydrogen,2004
+Delta 4M,,249.5,hydrogen,2003
+"Delta 4M+(4,2)",,292.7,hydrogen,2002
+"Delta 4M+(5,4)",,404.6,hydrogen,2009
+Zhuque-3,,560.0,liquid,2025
+H-II,,260.0,hydrogen,1994
+H-II,(2S),281.0,hydrogen,1994
+H-IIA 202,,285.0,hydrogen,2001
+Antares 110,,282.0,liquid,2013
+Antares 130,,282.0,liquid,2014
+Antares 230,,290.0,liquid,2016
+Zenit-2,,459.0,liquid,1985
+Atlas V 521,,433.5,hydrogen,2003
+Ariane 40,40,243.0,hydrogen,1990
+Ariane 40,40+,245.0,hydrogen,1990
+Falcon Heavy,,1400.0,liquid,2018
+Falcon 9,,333.4,liquid,2010
+Falcon 9,FT5,480.0,liquid,2018
+Falcon 9,FT4,480.0,liquid,2016
+Zhuque-2E,1,219.0,liquid,2024
+Feng Bao 1,,192.0,liquid,1972
+Chang Zheng 2,,190.0,liquid,1974
+Chang Zheng 2C,,192.0,liquid,1982
+Chang Zheng 2C,a,213.0,liquid,1982
+Chang Zheng 2C,b,245.0,liquid,1997
+Chang Zheng 2D,a,232.0,liquid,1992
+Chang Zheng 2E,,464.0,liquid,1990
+Chang Zheng 2F,T,480.0,liquid,2011
+Chang Zheng 6,,103.0,liquid,2015
+Chang Zheng 7,,594.0,liquid,2016
+Chang Zheng 7A,,615.0,hydrogen,2020
+Chang Zheng 8,,594.0,hydrogen,2020
+Chang Zheng 8A,,371.0,hydrogen,2025
+Chang Zheng 4,,249.0,liquid,1988
+Chang Zheng 4B,,254.4,liquid,1999
+Tianlong-2,,150.0,liquid,2023
+Titan II GLV,,150.0,liquid,1964
+Titan II SLV,,155.0,liquid,1988
+Titan IIIA,,161.7,liquid,1964
+Titan IIIB,,156.5,liquid,1966
+Titan IIIC,,626.2,liquid,1965
+Titan IIID,,613.0,liquid,1971
+Titan IIIE,,633.0,hydrogen,1974
+Titan 23B,,165.0,liquid,1971
+Titan 24B,,170.0,liquid,1971
+Titan 33B,,185.0,liquid,1971
+Titan 34B,,188.5,liquid,1975
+Titan 34D,,723.5,liquid,1982
+Commercial Titan 3,,680.0,liquid,1990
+Titan 403A,,906.0,liquid,1990
+Titan 403B,,910.0,liquid,1997
+ELDO A,,104.6,liquid,1968
+Europa II,,111.7,liquid,1971
+Atlas D,,119.0,liquid,1959
+Atlas E,,121.0,liquid,1960
+Atlas F/MSD,,122.0,liquid,1965
+Atlas F/PTS,,125.0,liquid,1974
+Atlas E/SVS,,125.0,liquid,1979
+Atlas E/SGS-2,,125.0,liquid,1983
+Atlas G Centaur,,166.1,hydrogen,1984
+Atlas H,,150.5,liquid,1983
+Atlas II,,187.0,hydrogen,1991
+Atlas IIA,,187.5,hydrogen,1992
+Atlas IIAS,,237.2,hydrogen,1993
+Atlas 3A,,225.0,hydrogen,2000
+Vega,,136.7,solid,2012
+Tsiklon-2A,,180.0,liquid,1967
+Tsiklon-2,,180.0,liquid,1969
+Tsiklon-3,,190.0,liquid,1977
+Dnepr,,211.0,liquid,1999
+Voskhod 11A57,,305.1,liquid,1963
+Vostok-L 8K72,,279.1,liquid,1958
+Vostok 8K72,,283.5,liquid,1960
+Vostok 8K72,K,287.0,liquid,1960
+Vostok 8A92,,285.9,liquid,1962
+Vostok 8A92M,,283.1,liquid,1964
+Polyot 11A59,,275.3,liquid,1963
+Vostok-2A 11A510,,280.7,liquid,1965
+Soyuz 11A511,,300.0,liquid,1966
+Soyuz-U,,310.0,liquid,1973
+Soyuz-U-PVB,Ikar,305.0,liquid,1999
+Soyuz-U-PVB,Fregat,308.0,liquid,1999
+Soyuz-2-1A,,313.0,liquid,2004
+Soyuz-2-1V,,160.0,liquid,2013
+Soyuz-FG,,308.0,liquid,2001
+Angara A5,,773.0,liquid,2014
+PSLV,,294.0,solid,1993
+PSLV,CA,230.0,solid,2007
+PSLV-XL,,230.0,solid,2008
+Jielong-3,,140.0,solid,2022
+Yinli-1,,400.0,solid,2024
+Strela,,105.0,liquid,2003
+Rokot,K,107.0,liquid,1990
+M-V,,139.0,solid,1997
+Thor Ablestar,,53.0,liquid,1960
+Thor Agena A,,53.1,liquid,1959
+Thorad SLV-2G Agena D,,91.4,liquid,1966
+Thor Delta,,50.7,liquid,1960
+Thor Delta A,,51.0,liquid,1962
+Thor Delta B,,51.8,liquid,1962
+Thor Delta C,,52.0,liquid,1963
+Thor Delta D,,64.7,liquid,1964
+Thor Delta E,,68.0,liquid,1965
+Thor DSV-2U,,49.5,liquid,1976
+Thor MG-18,,50.0,liquid,1965
+Thor Burner 2,,50.0,liquid,1966
+Delta 0300,,90.1,liquid,1972
+Delta 0900,,116.5,liquid,1972
+Delta 1410,,110.0,liquid,1975
+Delta 2313,,131.0,liquid,1974
+Delta 2913,,131.8,liquid,1975
+Delta 2914,,130.4,liquid,1974
+Delta 3914,,190.3,liquid,1975
+Delta 5920-8,,201.6,liquid,1989
+Delta 7920-8,,220.0,liquid,1998
+Delta 8930,,301.5,hydrogen,1998
+N-1,,90.0,liquid,1975
+N-2,,135.0,liquid,1981
+H-1,,142.0,hydrogen,1986
+Kosmos 65S3,,109.0,liquid,1964
+Gushenxing-2,,100.0,liquid,2026
+ARPA Taurus,,73.0,solid,1994
+Taurus 2110,,73.0,solid,1998
+LLV-1,,66.3,solid,1995
+Athena-2,,120.7,solid,1998
+Minotaur V,,36.2,solid,2013
+Terran 1,,77.1,liquid,2023
+Chang Zheng 1,,81.5,liquid,1970
+Chang Zheng 11,,58.0,solid,2015
+KT-2,,30.0,solid,2017
+Spectrum,,100.0,liquid,2025
+Black Arrow,,18.1,liquid,1969
+Eris Block 1,,35.0,liquid,2025
+SSLV,,120.0,solid,2022
+Shtil'-1,,40.0,liquid,1998
+LauncherOne,,24.4,liquid,2020
+RS1,,50.0,liquid,2023
+Firefly Alpha,I,54.1,liquid,2021
+Start,,60.0,solid,1995
+Start-1,,47.0,solid,1993
+Falcon 1,,27.2,liquid,2006
+Minotaur I,,36.3,solid,2000
+Kosmos 63S1,,48.1,liquid,1961
+Zoljanah,,40.0,solid,2021
+Mu-4S,,43.6,solid,1970
+Mu-3C,,41.6,solid,1974
+Mu-3H,,44.7,solid,1977
+Mu-3S,,49.3,solid,1980
+Mu-3S-II,,61.7,solid,1985
+HANBIT-NANO,H,15.0,solid,2025
+Diamant A,,18.5,liquid,1965
+Diamant B,,24.6,liquid,1970
+Diamant BP.4,,26.3,liquid,1975
+Shuang Quxian 1,,31.0,solid,2019
+Shuang Quxian 1,2,42.0,solid,2019
+Gushenxing 1,,30.0,solid,2020
+Gushenxing 1,1,33.0,solid,2020
+Kairos,,23.0,solid,2024
+KT-1,,20.0,solid,2002
+Kuaizhou,,30.0,solid,2013
+Zhuque-1,,27.0,solid,2018
+Shavit,,26.0,solid,1988
+Shavit 1,,30.0,solid,1995
+RSA-3,,23.6,solid,1989
+Pegasus,,18.5,solid,1990
+Pegasus/HAPS,,18.5,solid,1991
+Pegasus XL,,23.0,solid,1994
+Pegasus XL/HAPS,,23.0,solid,1997
+Electron,,12.6,liquid,2017
+Jielong-1,,19.5,solid,2019
+Super Strypi,,24.0,solid,2015
+Scout D-1,,21.3,solid,1972
+Scout E-1,,20.6,solid,1974
+Scout F-1,,20.6,solid,1975
+Scout G-1,,23.8,solid,1979
+Blue Scout II,,16.9,solid,1961
+Scout X-1,,16.7,solid,1960
+Scout X-2,1C,17.0,solid,1962
+Scout X-2B,,17.0,solid,1963
+Scout X-3,,17.0,solid,1963
+Scout X-4,,17.5,solid,1963
+Scout A,,17.9,solid,1965
+Scout B,,17.9,solid,1965
+Scout B-1,,17.5,solid,1971
+Conestoga 1620,,87.4,solid,1995
+VLS-1,,50.7,solid,1997
+ASLV,,39.0,solid,1987
+SLV-3,,17.0,solid,1979
+Lambda 4S,,9.4,solid,1966
